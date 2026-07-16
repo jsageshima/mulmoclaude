@@ -35,6 +35,8 @@ const deMessages = {
     placeholder: "Nachricht an Claude…",
     send: "Senden",
     stop: "Stoppen",
+    runningPlaceholder: "Läuft… Enter reiht die Nachricht ein",
+    removeBuffered: "Nachricht aus Warteschlange entfernen",
     attachFile: "Datei anhängen",
     fileTooLarge: "Datei zu groß ({sizeMB} MB). Das Maximum beträgt 30 MB.",
     unsupportedFileType: "Dateityp nicht unterstützt. Akzeptiert: Bilder, PDF, DOCX, XLSX, PPTX, Textdateien.",
@@ -48,6 +50,11 @@ const deMessages = {
       start: "Spracheingabe starten",
       stop: "Spracheingabe stoppen",
     },
+  },
+  cspViolation: {
+    notice:
+      "⚠ Eine Ansicht wollte {host} laden, aber die Content Security Policy hat es blockiert ({directive}). Zum Erlauben den Host in config/csp.json eintragen – nur wenn Sie ihm vertrauen.",
+    dismiss: "Schließen",
   },
   sessionHistoryPanel: {
     filters: {
@@ -139,6 +146,7 @@ const deMessages = {
     description: "Mit Remote-Zugriff kann ein Mobilgerät auf die Sammlungen und Feeds dieser MulmoClaude-Instanz zugreifen.",
     howTo: "Öffne auf deinem Smartphone {url} und melde dich mit demselben Google-Konto an.",
     customViewHint: "Für eine mobiltaugliche Ansicht bitte Claude, statt einer normalen Custom View eine {keyword} zu bauen.",
+    qrHint: "Oder scanne diesen QR-Code mit der Handykamera.",
   },
   sidebarHeader: {
     home: "Zum neuesten Chat",
@@ -239,6 +247,7 @@ const deMessages = {
       voice: "Sprache",
       chatIndex: "Chat-Index",
       journal: "Journal",
+      notifications: "Web Push",
       skills: "Skills",
       roles: "Rollen",
     },
@@ -246,6 +255,7 @@ const deMessages = {
       llm: "LLM",
       servers: "Server",
       workspace: "Arbeitsbereich",
+      notifications: "Benachrichtigungen",
       plugins: "Plugins",
       management: "Verwaltung",
     },
@@ -271,6 +281,18 @@ const deMessages = {
         "Aktiv: Für jedes hochgeladene Bild mit EXIF-GPS wird ein Standort-Sidecar in data/locations/ erzeugt. Aus: Es wird nichts automatisch erfasst; das LLM kann EXIF weiterhin auf Anforderung lesen.",
       statusOn: "Automatische Erfassung AN",
       statusOff: "Automatische Erfassung AUS",
+      loadError: "Einstellungen konnten nicht geladen werden",
+      saveError: "Speichern fehlgeschlagen",
+    },
+    notificationsTab: {
+      description:
+        "Erhalte eine Push-Benachrichtigung auf deinen registrierten Geräten, wenn eine hier gestartete Aufgabe abgeschlossen ist — praktisch, wenn du etwas fragst, weggehst und wissen willst, sobald die Antwort fertig ist.",
+      enableLabel: "Web Push senden, wenn eine Aufgabe abgeschlossen ist",
+      enableHint: "Wird ausgelöst, wenn ein hier gestarteter Chat abgeschlossen ist. Geplante und Hintergrundaufgaben lösen es nicht aus.",
+      remoteHostNote:
+        "Erfordert die RemoteHost-Verbindung (sie liefert die Anmeldung) und mindestens ein registriertes Gerät. Fehlt eines davon, passiert nichts.",
+      statusOn: "Web Push ist AN",
+      statusOff: "Web Push ist AUS",
       loadError: "Einstellungen konnten nicht geladen werden",
       saveError: "Speichern fehlgeschlagen",
     },
@@ -431,6 +453,8 @@ const deMessages = {
     rendered: "Gerendert",
     raw: "Roh",
     closeFile: "Datei schließen",
+    revealInOs: "Im Ordner anzeigen",
+    revealInOsFailed: "Ordner konnte nicht geöffnet werden",
   },
   fileContentRenderer: {
     download: "ZIP",
@@ -447,6 +471,9 @@ const deMessages = {
     redo: "Wiederholen",
     editMarp: "Folienquelle bearbeiten",
     marpEditorLabel: "Marp-Folienquelle",
+    openInOs: "Im Betriebssystem oeffnen",
+    openingInOs: "Wird geoeffnet…",
+    openInOsFailed: "Konnte nicht im Betriebssystem geoeffnet werden",
   },
   filesView: {
     chatPlaceholder: "Frage zu dieser Datei stellen…",

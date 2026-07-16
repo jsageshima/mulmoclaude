@@ -7,14 +7,19 @@ import { __resetForTests as resetTokenState, generateAndWriteToken } from "../..
 import {
   buildCliArgs,
   buildDockerSpawnArgs,
+  buildMulmoclaudeServer,
+  dockerUserCapArgs,
+  dockerBindMountArgs,
   buildMcpConfig,
   buildUserMessageLine,
   CONTAINER_WORKSPACE_PATH,
   type Platform,
   prepareUserServers,
   resolveMcpConfigPaths,
+  resolveSystemPromptPaths,
   rewriteLocalhostForDocker,
   userServerAllowedToolNames,
+  workspaceModuleMounts,
 } from "../../server/agent/config.js";
 import type { McpServerSpec } from "../../server/system/config.js";
 
@@ -68,12 +73,35 @@ describe("buildMcpConfig", () => {
     const server = (config.mcpServers as Record<string, unknown>).mulmoclaude as Record<string, unknown>;
     assert.equal((server.env as Record<string, string>).NODE_PATH, undefined);
   });
+
+  it("docker server registers the ESM resolver hook via a bootstrap that calls register() (#1982)", async () => {
+    const config = buildMcpConfig({ chatSessionId: "s", port: 3001, activePlugins: [], useDocker: true }) as Record<string, unknown>;
+    const server = (config.mcpServers as Record<string, unknown>).mulmoclaude as Record<string, unknown>;
+    const args = server.args as string[];
+    const importIdx = args.indexOf("--import");
+    assert.ok(importIdx !== -1, "--import flag must be present so the ESM loader hook is registered");
+    // Points at the bootstrap — NOT the loader directly. `--import
+    // <loader>` only evaluates the module's top level; a bootstrap
+    // that calls `register()` is what actually wires the resolve
+    // hook into Node's loader chain (Codex review).
+    assert.equal(args[importIdx + 1], "file:///app/server/agent/mcp-esm-bootstrap.mjs");
+    // The mcp-server script must still be the LAST arg so tsx treats it
+    // as the entry point rather than a flag operand.
+    assert.equal(args[args.length - 1], "/app/server/agent/mcp-server.ts");
+  });
+
+  it("native (non-docker) server does NOT include --import (loader hook is a Docker-only fix)", async () => {
+    const config = buildMcpConfig({ chatSessionId: "s", port: 3001, activePlugins: [], useDocker: false }) as Record<string, unknown>;
+    const server = (config.mcpServers as Record<string, unknown>).mulmoclaude as Record<string, unknown>;
+    const args = server.args as string[];
+    assert.ok(!args.includes("--import"), "--import must not leak into native mode where the loader isn't relevant");
+  });
 });
 
 describe("buildCliArgs", () => {
   it("includes required flags", async () => {
     const args = buildCliArgs({
-      systemPrompt: "You are helpful",
+      systemPromptPath: "/tmp/system-prompt.md",
       activePlugins: [],
     });
 
@@ -82,10 +110,26 @@ describe("buildCliArgs", () => {
     // stream-json is used for both input and output formats.
     assert.equal(args.filter((arg) => arg === "stream-json").length, 2, "stream-json should appear twice (input + output format)");
     assert.ok(args.includes("--verbose"));
-    assert.ok(args.includes("--system-prompt"));
-    assert.ok(args.includes("You are helpful"));
+    assert.ok(args.includes("--system-prompt-file"));
+    assert.ok(args.includes("/tmp/system-prompt.md"));
     assert.ok(args.includes("-p"));
     assert.ok(args.includes("--allowedTools"));
+  });
+
+  it("passes the system prompt as a file path, never inline (#2078 Windows ENAMETOOLONG)", async () => {
+    // Regression: an inline `--system-prompt <text>` puts the whole
+    // prompt on the command line. On Windows CreateProcess caps the
+    // command line at ~32k chars, so a workspace with a rich role +
+    // plugins + memory pushed the prompt past the cap and every spawn
+    // failed with ENAMETOOLONG before the CLI even started.
+    const args = buildCliArgs({
+      systemPromptPath: "/tmp/system-prompt.md",
+      activePlugins: [],
+    });
+    const fileIdx = args.indexOf("--system-prompt-file");
+    assert.ok(fileIdx >= 0, "must pass --system-prompt-file");
+    assert.equal(args[fileIdx + 1], "/tmp/system-prompt.md");
+    assert.ok(!args.includes("--system-prompt"), "inline --system-prompt must never be emitted (Windows ENAMETOOLONG)");
   });
 
   it("does NOT pass the user message as a CLI argument", async () => {
@@ -93,7 +137,7 @@ describe("buildCliArgs", () => {
     // input mode. Passing it as `-p <text>` (the old mode) bypasses
     // slash-command resolution for Claude Code skills.
     const args = buildCliArgs({
-      systemPrompt: "You are helpful",
+      systemPromptPath: "/tmp/system-prompt.md",
       activePlugins: [],
     });
     const pIdx = args.indexOf("-p");
@@ -105,7 +149,7 @@ describe("buildCliArgs", () => {
 
   it("includes MCP tool names in allowedTools", async () => {
     const args = buildCliArgs({
-      systemPrompt: "test",
+      systemPromptPath: "/tmp/sp.md",
       activePlugins: ["manageBookmarks"],
     });
 
@@ -121,7 +165,7 @@ describe("buildCliArgs", () => {
     // Regression guard: a strict --allowedTools that omits `Skill`
     // permission-denies every Skill({skill:"…"}) call (Execute skill
     // error + Glob fallback). See plans/done/fix-skill-tool-allowlist.md.
-    const args = buildCliArgs({ systemPrompt: "test", activePlugins: [] });
+    const args = buildCliArgs({ systemPromptPath: "/tmp/sp.md", activePlugins: [] });
     const allowedStr = args[args.indexOf("--allowedTools") + 1];
     const tools = allowedStr.split(",");
     assert.ok(tools.includes("Skill"), `--allowedTools must list "Skill" (got: ${allowedStr})`);
@@ -129,7 +173,7 @@ describe("buildCliArgs", () => {
 
   it("includes --resume when claudeSessionId provided", async () => {
     const args = buildCliArgs({
-      systemPrompt: "test",
+      systemPromptPath: "/tmp/sp.md",
       activePlugins: [],
       claudeSessionId: "sess_123",
     });
@@ -141,7 +185,7 @@ describe("buildCliArgs", () => {
 
   it("omits --resume when no claudeSessionId", async () => {
     const args = buildCliArgs({
-      systemPrompt: "test",
+      systemPromptPath: "/tmp/sp.md",
       activePlugins: [],
     });
 
@@ -150,7 +194,7 @@ describe("buildCliArgs", () => {
 
   it("includes --mcp-config when path provided", async () => {
     const args = buildCliArgs({
-      systemPrompt: "test",
+      systemPromptPath: "/tmp/sp.md",
       activePlugins: ["foo"],
       mcpConfigPath: "/tmp/mcp.json",
     });
@@ -162,7 +206,7 @@ describe("buildCliArgs", () => {
 
   it("omits --mcp-config when no path", async () => {
     const args = buildCliArgs({
-      systemPrompt: "test",
+      systemPromptPath: "/tmp/sp.md",
       activePlugins: [],
     });
 
@@ -173,18 +217,18 @@ describe("buildCliArgs", () => {
     // The handler tool lives inside our MCP server. With no
     // --mcp-config the CLI can't resolve it and refuses to start;
     // gate the flag together with --mcp-config.
-    const withMcp = buildCliArgs({ systemPrompt: "x", activePlugins: ["foo"], mcpConfigPath: "/tmp/mcp.json" });
+    const withMcp = buildCliArgs({ systemPromptPath: "/tmp/sp.md", activePlugins: ["foo"], mcpConfigPath: "/tmp/mcp.json" });
     const withMcpIdx = withMcp.indexOf("--permission-prompt-tool");
     assert.ok(withMcpIdx >= 0, "must pass --permission-prompt-tool when MCP is configured");
     assert.equal(withMcp[withMcpIdx + 1], "mcp__mulmoclaude__handlePermission");
 
-    const withoutMcp = buildCliArgs({ systemPrompt: "x", activePlugins: [] });
+    const withoutMcp = buildCliArgs({ systemPromptPath: "/tmp/sp.md", activePlugins: [] });
     assert.ok(!withoutMcp.includes("--permission-prompt-tool"), "must NOT pass --permission-prompt-tool in no-MCP sessions");
   });
 
   it("includes --effort when effortLevel is set", async () => {
     const args = buildCliArgs({
-      systemPrompt: "test",
+      systemPromptPath: "/tmp/sp.md",
       activePlugins: [],
       effortLevel: "high",
     });
@@ -196,7 +240,7 @@ describe("buildCliArgs", () => {
 
   it("omits --effort when effortLevel is unset", async () => {
     const args = buildCliArgs({
-      systemPrompt: "test",
+      systemPromptPath: "/tmp/sp.md",
       activePlugins: [],
     });
 
@@ -244,6 +288,51 @@ describe("resolveMcpConfigPaths", () => {
         assert.ok(!derivedPath.includes(".."), `traversal leaked into ${derivedPath}`);
         assert.ok(!derivedPath.includes("etc"), `path component leaked into ${derivedPath}`);
         assert.ok(derivedPath.includes("mcp-pwn.json"), `expected sanitized segment, got ${derivedPath}`);
+      }
+    }
+  });
+});
+
+describe("resolveSystemPromptPaths", () => {
+  it("uses tmpdir for native runs (no docker)", async () => {
+    const paths = resolveSystemPromptPaths({
+      workspacePath: "/ws",
+      sessionId: "abc",
+      useDocker: false,
+    });
+    assert.equal(paths.hostPath, join(tmpdir(), "mulmoclaude-system-prompt-abc.md"));
+    assert.equal(paths.argPath, paths.hostPath);
+  });
+
+  it("uses workspace .mulmoclaude dir for docker runs so the container can read it", async () => {
+    const paths = resolveSystemPromptPaths({
+      workspacePath: "/ws",
+      sessionId: "abc",
+      useDocker: true,
+    });
+    assert.equal(paths.hostPath, join("/ws", ".mulmoclaude", "system-prompt-abc.md"));
+    assert.equal(paths.argPath, `${CONTAINER_WORKSPACE_PATH}/.mulmoclaude/system-prompt-abc.md`);
+  });
+
+  it("docker hostPath and argPath differ", async () => {
+    const paths = resolveSystemPromptPaths({
+      workspacePath: "/ws",
+      sessionId: "s",
+      useDocker: true,
+    });
+    assert.notEqual(paths.hostPath, paths.argPath);
+  });
+
+  it("sanitizes path-injecting sessionId (CodeQL js/path-injection)", async () => {
+    const evil = "../../etc/pwn";
+    for (const useDocker of [true, false]) {
+      const paths = resolveSystemPromptPaths({ workspacePath: "/ws", sessionId: evil, useDocker });
+      // basename collapses the traversal to "pwn"; nothing of the
+      // crafted prefix survives into either derived path.
+      for (const derivedPath of [paths.hostPath, paths.argPath]) {
+        assert.ok(!derivedPath.includes(".."), `traversal leaked into ${derivedPath}`);
+        assert.ok(!derivedPath.includes("etc"), `path component leaked into ${derivedPath}`);
+        assert.ok(derivedPath.includes("system-prompt-pwn.md"), `expected sanitized segment, got ${derivedPath}`);
       }
     }
   });
@@ -405,6 +494,56 @@ describe("buildDockerSpawnArgs", () => {
     try {
       const args = buildDockerSpawnArgs({ ...baseParams(), platform: "win32" as Platform, packageRoot: root });
       assert.ok(!args.some((token) => token.includes(":/app/pkg_modules/")));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // #2056: npx can nest deps in `<packageRoot>/node_modules` instead of
+  // hoisting them to `<projectRoot>/node_modules` (version conflict, or a
+  // half-deduped npx cache). Only projectRoot's node_modules is mounted to
+  // /app/node_modules, so those nested deps are invisible and the broker dies
+  // at load. Mount the nested tree onto /app/pkg_modules (on NODE_PATH + the
+  // ESM hook path). Platform-agnostic — the npx nesting happens on macOS too.
+  it("mounts nested packageRoot/node_modules at /app/pkg_modules in the npx layout (#2056)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mc-npxroot-"));
+    try {
+      mkdirSync(join(root, "node_modules", "@mulmoclaude", "chart-plugin"), { recursive: true });
+      const args = buildDockerSpawnArgs({ ...baseParams(), projectRoot: "/consumer", packageRoot: root });
+      const toDocker = (hostPath: string): string => hostPath.replace(/\\/g, "/");
+      assert.ok(args.includes(`${toDocker(join(root, "node_modules"))}:/app/pkg_modules:ro`));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("adds no nested-node_modules mount in the dev layout where packageRoot === projectRoot (#2056)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mc-devroot-"));
+    try {
+      mkdirSync(join(root, "node_modules", "express"), { recursive: true });
+      const args = buildDockerSpawnArgs({ ...baseParams(), projectRoot: root, packageRoot: root });
+      assert.ok(!args.some((token) => token.endsWith(":/app/pkg_modules:ro")));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // The nested-tree mount (whole dir at /app/pkg_modules) and the per-package
+  // mounts (/app/pkg_modules/@scope/name) would collide — a child bind mount
+  // into a read-only parent fails `docker run`. They must stay exclusive. An
+  // install-from-source / `npm link` on Windows has BOTH a `packages/` tree AND
+  // a distinct packageRoot with a nested node_modules; the per-package mounts
+  // own /app/pkg_modules there, so the whole-tree mount must NOT be added.
+  it("skips the nested mount when a packages/ tree is present, avoiding a /app/pkg_modules collision (#2056)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mc-srcinstall-"));
+    try {
+      seedWorkspacePackages(root); // creates packages/…
+      mkdirSync(join(root, "node_modules", "@mulmoclaude", "chart-plugin"), { recursive: true });
+      const args = buildDockerSpawnArgs({ ...baseParams(), platform: "win32" as Platform, projectRoot: "/consumer", packageRoot: root });
+      // Per-package mounts present (workspaceModuleMounts owns /app/pkg_modules)…
+      assert.ok(args.some((token) => token.includes("/app/pkg_modules/@mulmoclaude/core:ro")));
+      // …and the whole-tree nested mount is NOT added (no collision).
+      assert.ok(!args.some((token) => token.endsWith(":/app/pkg_modules:ro")));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -837,7 +976,7 @@ describe("buildUserMessageLine", () => {
 describe("buildCliArgs — extraAllowedTools", () => {
   it("merges extraAllowedTools into --allowedTools", async () => {
     const args = buildCliArgs({
-      systemPrompt: "s",
+      systemPromptPath: "/tmp/sp.md",
       activePlugins: [],
       extraAllowedTools: ["mcp__claude_ai_Gmail", "mcp__claude_ai_Google_Calendar"],
     });
@@ -889,5 +1028,118 @@ describe("buildMcpConfig — bearer token env (#325)", () => {
     const server = servers.mulmoclaude as Record<string, unknown>;
     const env = server.env as Record<string, string>;
     assert.equal(env.MULMOCLAUDE_AUTH_TOKEN, undefined);
+  });
+});
+
+describe("dockerUserCapArgs", () => {
+  it("runs the container as the host user (zero caps) when SSH forward is off", () => {
+    assert.deepEqual(dockerUserCapArgs(false, 501, 20), ["--user", "501:20"]);
+  });
+
+  it("adds the 5 minimum caps + HOST_UID/GID (no --user) when SSH forward is on", () => {
+    const args = dockerUserCapArgs(true, 501, 20);
+    assert.ok(!args.includes("--user"), "must not also pass --user");
+    for (const cap of ["CHOWN", "FOWNER", "DAC_OVERRIDE", "SETUID", "SETGID"]) {
+      assert.ok(args.includes(cap), `missing cap ${cap}`);
+    }
+    assert.ok(args.includes("HOST_UID=501"));
+    assert.ok(args.includes("HOST_GID=20"));
+  });
+});
+
+describe("dockerBindMountArgs", () => {
+  const opts = {
+    projectRoot: "/proj",
+    packageRoot: "/pkg",
+    workspacePath: "/ws",
+    homeDir: "/home/u",
+    packagesMount: ["-v", "/pkg/packages:/app/packages:ro"],
+    platform: "linux" as Platform,
+  };
+
+  it("mounts node_modules from projectRoot and server/src from packageRoot, read-only", () => {
+    const args = dockerBindMountArgs(opts);
+    assert.ok(args.includes("/proj/node_modules:/app/node_modules:ro"));
+    assert.ok(args.includes("/pkg/server:/app/server:ro"));
+    assert.ok(args.includes("/pkg/src:/app/src:ro"));
+  });
+
+  it("splices in the caller's packagesMount and mounts the workspace + .claude config", () => {
+    const args = dockerBindMountArgs(opts);
+    assert.ok(args.includes("/pkg/packages:/app/packages:ro"), "packagesMount not spliced in");
+    assert.ok(
+      args.some((arg) => arg.startsWith("/ws:")),
+      "workspace mount missing",
+    );
+    assert.ok(args.some((arg) => arg.endsWith(":/home/node/.claude")));
+    assert.ok(args.some((arg) => arg.endsWith(":/home/node/.claude.json")));
+  });
+
+  it("converts Windows backslash host paths to forward slashes for -v", () => {
+    const args = dockerBindMountArgs({ ...opts, projectRoot: "C:\\Users\\me\\proj" });
+    assert.ok(args.includes("C:/Users/me/proj/node_modules:/app/node_modules:ro"));
+  });
+});
+
+// #2052: `test/agent/test_mcp_docker_smoke.ts` used to hardcode its `docker run`
+// argv, so PR #1974 (the /app/pkg_modules fallback) and PR #1995 (the --import
+// bootstrap) shipped without the smoke test ever seeing them. It kept
+// reproducing the pre-#1974 layout, and a Windows user re-reported the old
+// error as proof the fixes hadn't landed. The smoke test now derives its argv
+// from the shipped builders; these assertions pin that wiring on every PR,
+// where the Docker-dependent smoke test cannot run.
+describe("MCP child wiring (regression guard for #2052)", () => {
+  const REPO_ROOT = join(import.meta.dirname, "../..");
+  const identity = (hostPath: string): string => hostPath;
+
+  it("gives the Docker child the /app/pkg_modules fallback on NODE_PATH", () => {
+    const spec = buildMulmoclaudeServer({ chatSessionId: "s", port: 1, activePlugins: [], useDocker: true });
+    assert.equal(spec.env.NODE_PATH, "/app/node_modules:/app/pkg_modules");
+  });
+
+  it("registers the ESM resolver bootstrap via --import on the Docker child", () => {
+    const spec = buildMulmoclaudeServer({ chatSessionId: "s", port: 1, activePlugins: [], useDocker: true });
+    assert.equal(spec.command, "tsx");
+    assert.deepEqual(spec.args.slice(0, 2), ["--import", "file:///app/server/agent/mcp-esm-bootstrap.mjs"]);
+    assert.equal(spec.args.at(-1), "/app/server/agent/mcp-server.ts");
+  });
+
+  it("leaves the native child alone: no NODE_PATH, no --import", () => {
+    const spec = buildMulmoclaudeServer({ chatSessionId: "s", port: 1, activePlugins: [], useDocker: false });
+    assert.equal(spec.env.NODE_PATH, undefined);
+    assert.equal(spec.args.includes("--import"), false);
+  });
+
+  it("mounts every workspace package under /app/pkg_modules on win32 only", () => {
+    const win = workspaceModuleMounts(REPO_ROOT, "win32", identity);
+    assert.ok(
+      win.some((arg) => arg.endsWith(":/app/pkg_modules/@mulmoclaude/x-plugin:ro")),
+      `x-plugin fallback mount missing from: ${win.join(" ")}`,
+    );
+    assert.ok(
+      win.some((arg) => arg.endsWith(":/app/pkg_modules/@mulmoclaude/core:ro")),
+      `core fallback mount missing from: ${win.join(" ")}`,
+    );
+    assert.deepEqual(workspaceModuleMounts(REPO_ROOT, "linux", identity), []);
+  });
+
+  // The actual #2052 production bug: the fallback only covered `@mulmoclaude/*`,
+  // but yarn junctions EVERY workspace package. `@mulmobridge/protocol` (reached
+  // via src/types/events.ts) and `@mulmobridge/client` dangled inside the Linux
+  // container on a Windows host, so the MCP child died at load with
+  // MODULE_NOT_FOUND and every tool — `handlePermission` included — disappeared.
+  it("covers non-@mulmoclaude workspace scopes the MCP child imports", () => {
+    const win = workspaceModuleMounts(REPO_ROOT, "win32", identity);
+    for (const pkg of ["@mulmobridge/protocol", "@mulmobridge/client"]) {
+      assert.ok(
+        win.some((arg) => arg.endsWith(`:/app/pkg_modules/${pkg}:ro`)),
+        `${pkg} fallback mount missing — the MCP child cannot load without it`,
+      );
+    }
+  });
+
+  it("skips the unscoped launcher package", () => {
+    const win = workspaceModuleMounts(REPO_ROOT, "win32", identity);
+    assert.ok(!win.some((arg) => arg.endsWith(":/app/pkg_modules/mulmoclaude:ro")));
   });
 });

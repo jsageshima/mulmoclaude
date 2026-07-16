@@ -35,6 +35,8 @@ const frMessages = {
     placeholder: "Message à Claude…",
     send: "Envoyer",
     stop: "Arrêter",
+    runningPlaceholder: "En cours… appuyez sur Entrée pour mettre en file",
+    removeBuffered: "Supprimer le message en file",
     attachFile: "Joindre un fichier",
     fileTooLarge: "Fichier trop volumineux ({sizeMB} Mo). La limite est de 30 Mo.",
     unsupportedFileType: "Type de fichier non pris en charge. Acceptés : images, PDF, DOCX, XLSX, PPTX, fichiers texte.",
@@ -48,6 +50,11 @@ const frMessages = {
       start: "Démarrer la saisie vocale",
       stop: "Arrêter la saisie vocale",
     },
+  },
+  cspViolation: {
+    notice:
+      "⚠ Une vue a tenté de charger {host}, mais la politique de sécurité du contenu l'a bloqué ({directive}). Pour l'autoriser, ajoutez l'hôte à config/csp.json, uniquement si vous lui faites confiance.",
+    dismiss: "Fermer",
   },
   sessionHistoryPanel: {
     filters: {
@@ -137,6 +144,7 @@ const frMessages = {
     description: "L'accès distant permet à un appareil mobile de se connecter aux collections et aux flux de ce MulmoClaude.",
     howTo: "Sur votre téléphone, ouvrez {url} et connectez-vous avec le même compte Google.",
     customViewHint: "Pour une vue adaptée au mobile, demandez à Claude de créer une {keyword} (pas une custom view classique).",
+    qrHint: "Ou scannez ce code QR avec l'appareil photo de votre téléphone.",
   },
   sidebarHeader: {
     home: "Aller à la dernière conversation",
@@ -237,6 +245,7 @@ const frMessages = {
       voice: "Voix",
       chatIndex: "Index du chat",
       journal: "Journal",
+      notifications: "Web Push",
       skills: "Skills",
       roles: "Rôles",
     },
@@ -244,6 +253,7 @@ const frMessages = {
       llm: "LLM",
       servers: "Serveurs",
       workspace: "Espace de travail",
+      notifications: "Notifications",
       plugins: "Plugins",
       management: "Gestion",
     },
@@ -268,6 +278,18 @@ const frMessages = {
         "Activé : chaque image envoyée avec GPS EXIF génère un sidecar de localisation dans data/locations/. Désactivé : rien n'est capturé automatiquement ; le LLM peut toujours extraire EXIF à la demande.",
       statusOn: "Capture automatique ACTIVÉE",
       statusOff: "Capture automatique DÉSACTIVÉE",
+      loadError: "Échec du chargement des paramètres",
+      saveError: "Échec de l'enregistrement",
+    },
+    notificationsTab: {
+      description:
+        "Recevez une notification push sur vos appareils enregistrés lorsqu'une tâche que vous avez lancée ici se termine — pratique quand vous posez une question, vous éloignez et voulez savoir dès que la réponse est prête.",
+      enableLabel: "Envoyer une Web Push à la fin d'une tâche",
+      enableHint: "Se déclenche à la fin d'une conversation que vous avez lancée ici. Les tâches planifiées et en arrière-plan ne la déclenchent pas.",
+      remoteHostNote:
+        "Nécessite la connexion RemoteHost (qui fournit l'authentification) et au moins un appareil enregistré. Si l'un manque, rien ne se passe.",
+      statusOn: "Web Push est ACTIVÉ",
+      statusOff: "Web Push est DÉSACTIVÉ",
       loadError: "Échec du chargement des paramètres",
       saveError: "Échec de l'enregistrement",
     },
@@ -427,6 +449,8 @@ const frMessages = {
     rendered: "Rendu",
     raw: "Source",
     closeFile: "Fermer le fichier",
+    revealInOs: "Afficher dans le dossier",
+    revealInOsFailed: "Échec de l'affichage dans le dossier",
   },
   fileContentRenderer: {
     download: "ZIP",
@@ -443,6 +467,9 @@ const frMessages = {
     redo: "Rétablir",
     editMarp: "Modifier la source de la diapositive",
     marpEditorLabel: "Source des diapositives Marp",
+    openInOs: "Ouvrir dans le système",
+    openingInOs: "Ouverture…",
+    openInOsFailed: "Échec de l'ouverture dans le système",
   },
   filesView: {
     chatPlaceholder: "Posez une question sur ce fichier…",

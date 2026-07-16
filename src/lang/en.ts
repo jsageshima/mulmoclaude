@@ -57,6 +57,8 @@ const enMessages = {
     placeholder: "Message Claude…",
     send: "Send",
     stop: "Stop",
+    runningPlaceholder: "Running… press Enter to queue for later",
+    removeBuffered: "Remove queued message",
     attachFile: "Attach file",
     fileTooLarge: "File too large ({sizeMB} MB). Maximum is 30 MB.",
     unsupportedFileType: "File type not supported. Accepted: images, PDF, DOCX, XLSX, PPTX, text files.",
@@ -70,6 +72,11 @@ const enMessages = {
       start: "Start voice input",
       stop: "Stop voice input",
     },
+  },
+  cspViolation: {
+    notice:
+      "⚠ A view tried to load {host}, but the content security policy blocked it ({directive}). To allow it, add the host to config/csp.json — only if you trust it.",
+    dismiss: "Dismiss",
   },
   sessionHistoryPanel: {
     filters: {
@@ -157,6 +164,7 @@ const enMessages = {
     description: "Remote access lets a mobile device connect to this MulmoClaude's collections and feeds.",
     howTo: "On your phone, open {url} and sign in with the same Google account.",
     customViewHint: "For a mobile-friendly view, ask Claude to build a {keyword} (not a regular custom view).",
+    qrHint: "Or scan this QR code with your phone's camera.",
   },
   sidebarHeader: {
     home: "Go to latest chat",
@@ -256,6 +264,7 @@ const enMessages = {
       voice: "Voice",
       chatIndex: "Chat index",
       journal: "Journal",
+      notifications: "Web Push",
       skills: "Skills",
       roles: "Roles",
     },
@@ -263,6 +272,7 @@ const enMessages = {
       llm: "LLM",
       servers: "Servers",
       workspace: "Workspace",
+      notifications: "Notifications",
       plugins: "Plugins",
       management: "Management",
     },
@@ -287,6 +297,18 @@ const enMessages = {
         "When on, every uploaded image with EXIF GPS gets a location sidecar at data/locations/. Off: nothing is captured automatically; the LLM can still extract EXIF on demand.",
       statusOn: "Auto-capture is ON",
       statusOff: "Auto-capture is OFF",
+      loadError: "Failed to load settings",
+      saveError: "Failed to save",
+    },
+    notificationsTab: {
+      description:
+        "Get a push on your registered devices when a task you started here finishes — handy when you ask something, step away, and want to know the moment the answer is ready.",
+      enableLabel: "Send a Web Push when a task finishes",
+      enableHint: "Fires when a chat you started here completes. Scheduled and background tasks don't trigger it.",
+      remoteHostNote:
+        "Requires the RemoteHost connection (it supplies the sign-in) and at least one registered device. With either missing, this does nothing.",
+      statusOn: "Web Push is ON",
+      statusOff: "Web Push is OFF",
       loadError: "Failed to load settings",
       saveError: "Failed to save",
     },
@@ -444,6 +466,8 @@ const enMessages = {
     rendered: "Rendered",
     raw: "Raw",
     closeFile: "Close file",
+    revealInOs: "Show in folder",
+    revealInOsFailed: "Failed to show in folder",
   },
   fileContentRenderer: {
     download: "ZIP",
@@ -460,6 +484,9 @@ const enMessages = {
     redo: "Redo",
     editMarp: "Edit slide source",
     marpEditorLabel: "Marp slide source",
+    openInOs: "Open in OS",
+    openingInOs: "Opening…",
+    openInOsFailed: "Failed to open in OS",
   },
   filesView: {
     chatPlaceholder: "Ask about this file…",

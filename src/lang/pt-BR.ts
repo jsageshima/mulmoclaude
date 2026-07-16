@@ -35,6 +35,8 @@ const ptBRMessages = {
     placeholder: "Mensagem para Claude…",
     send: "Enviar",
     stop: "Parar",
+    runningPlaceholder: "Em execução… pressione Enter para enfileirar",
+    removeBuffered: "Remover mensagem da fila",
     attachFile: "Anexar arquivo",
     fileTooLarge: "Arquivo muito grande ({sizeMB} MB). O limite é 30 MB.",
     unsupportedFileType: "Tipo de arquivo não suportado. Aceitos: imagens, PDF, DOCX, XLSX, PPTX e arquivos de texto.",
@@ -48,6 +50,11 @@ const ptBRMessages = {
       start: "Iniciar entrada de voz",
       stop: "Parar entrada de voz",
     },
+  },
+  cspViolation: {
+    notice:
+      "⚠ Uma visualização tentou carregar {host}, mas a política de segurança de conteúdo bloqueou ({directive}). Para permitir, adicione o host a config/csp.json — somente se você confiar nele.",
+    dismiss: "Dispensar",
   },
   sessionHistoryPanel: {
     filters: {
@@ -137,6 +144,7 @@ const ptBRMessages = {
     description: "O acesso remoto permite que um dispositivo móvel se conecte às coleções e feeds deste MulmoClaude.",
     howTo: "No seu telefone, abra {url} e entre com a mesma conta do Google.",
     customViewHint: "Para uma visualização adaptada ao celular, peça ao Claude para criar uma {keyword} (não uma custom view comum).",
+    qrHint: "Ou escaneie este código QR com a câmera do seu celular.",
   },
   sidebarHeader: {
     home: "Ir para o chat mais recente",
@@ -237,6 +245,7 @@ const ptBRMessages = {
       voice: "Voz",
       chatIndex: "Índice de chat",
       journal: "Diário",
+      notifications: "Web Push",
       skills: "Skills",
       roles: "Papéis",
     },
@@ -244,6 +253,7 @@ const ptBRMessages = {
       llm: "LLM",
       servers: "Servidores",
       workspace: "Espaço de trabalho",
+      notifications: "Notificações",
       plugins: "Plugins",
       management: "Gerenciamento",
     },
@@ -268,6 +278,17 @@ const ptBRMessages = {
         "Ativado: cada imagem enviada com GPS no EXIF gera um sidecar de localização em data/locations/. Desativado: nada é capturado automaticamente; o LLM ainda pode extrair EXIF manualmente.",
       statusOn: "Captura automática ATIVADA",
       statusOff: "Captura automática DESATIVADA",
+      loadError: "Falha ao carregar as configurações",
+      saveError: "Falha ao salvar",
+    },
+    notificationsTab: {
+      description:
+        "Receba uma notificação push nos seus dispositivos registrados quando uma tarefa que você iniciou aqui terminar — útil quando você pergunta algo, se afasta e quer saber assim que a resposta estiver pronta.",
+      enableLabel: "Enviar um Web Push quando uma tarefa terminar",
+      enableHint: "Dispara quando um chat que você iniciou aqui é concluído. Tarefas agendadas e em segundo plano não o acionam.",
+      remoteHostNote: "Requer a conexão RemoteHost (que fornece o login) e pelo menos um dispositivo registrado. Se algum faltar, não faz nada.",
+      statusOn: "Web Push está ATIVADO",
+      statusOff: "Web Push está DESATIVADO",
       loadError: "Falha ao carregar as configurações",
       saveError: "Falha ao salvar",
     },
@@ -424,6 +445,8 @@ const ptBRMessages = {
     rendered: "Renderizado",
     raw: "Fonte",
     closeFile: "Fechar arquivo",
+    revealInOs: "Mostrar na pasta",
+    revealInOsFailed: "Falha ao mostrar na pasta",
   },
   fileContentRenderer: {
     download: "ZIP",
@@ -440,6 +463,9 @@ const ptBRMessages = {
     redo: "Refazer",
     editMarp: "Editar código do slide",
     marpEditorLabel: "Código do slide Marp",
+    openInOs: "Abrir no SO",
+    openingInOs: "Abrindo…",
+    openInOsFailed: "Falha ao abrir no SO",
   },
   filesView: {
     chatPlaceholder: "Pergunte sobre este arquivo…",

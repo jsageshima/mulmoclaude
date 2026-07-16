@@ -10,8 +10,6 @@ import {
   waitForRenderedBeatImage,
 } from "../fixtures/present-mulmo-script";
 
-import { ONE_SECOND_MS } from "../../server/utils/time.ts";
-
 const SCRIPT_TITLE = "Test Mulmo Script";
 const SCRIPT_DESCRIPTION = "A short test script used by the smoke test.";
 const SESSION_PATH = "/chat/mulmo-session";
@@ -150,8 +148,8 @@ test.describe("presentMulmoScript plugin", () => {
     page.on("pageerror", (err) => errors.push(err.message));
 
     await openMulmoSessionAndSelectScript(page, SESSION_PATH);
-    // Give the View a beat to mount and kick off its fetches.
-    await page.waitForTimeout(ONE_SECOND_MS / 2);
+    // assertScriptHeader waits for the View to mount and render its header,
+    // by which point any mount-time page error would have been captured.
     await assertScriptHeader(page, SCRIPT_TITLE);
     expect(errors).toEqual([]);
   });
@@ -214,6 +212,11 @@ test.describe("presentMulmoScript plugin", () => {
     // landing.
     await page.getByTestId("mulmo-script-generate-movie-button").click();
     const errorChip = await assertMovieErrorChip(page, SSE_ERROR_MESSAGE);
+    // The linter's assertion detector doesn't pick up `expect.poll`
+    // as an assertion (looks for `expect(x).to*` chains). Add an
+    // explicit expect on the returned Locator; `assertMovieErrorChip`
+    // guarantees it's visible so this is a documented no-op.
+    await expect(errorChip).toBeVisible();
     await expect.poll(getGenerateMovieCalls).toBe(1);
 
     // Retry: same endpoint is hit again, chip stays (same error replays).

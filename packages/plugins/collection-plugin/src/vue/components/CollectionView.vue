@@ -65,11 +65,14 @@
         :key="action.id"
         type="button"
         class="h-8 px-2.5 flex items-center gap-1 rounded border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-600 font-bold text-xs transition-colors disabled:opacity-50"
-        :disabled="collectionActionPending"
+        :disabled="collectionActionPending || isActionRunning(action.id)"
         :data-testid="`collections-action-${action.id}`"
         @click="runCollectionAction(action)"
       >
-        <span v-if="action.icon" class="material-icons text-sm">{{ action.icon }}</span>
+        <!-- A running `kind:"agent"` worker replaces the icon with a spinner
+             until the completion ping's refetch clears its run key. -->
+        <span v-if="isActionRunning(action.id)" class="material-icons text-sm animate-spin">progress_activity</span>
+        <span v-else-if="action.icon" class="material-icons text-sm">{{ action.icon }}</span>
         <span>{{ action.label }}</span>
       </button>
 
@@ -211,18 +214,46 @@
             <span class="material-icons text-sm">{{ cv.icon || (cv.target === "mobile" ? "smartphone" : "dashboard_customize") }}</span>
             <span>{{ cv.label }}</span>
           </button>
-          <!-- "+" — ask Claude to author a new custom view for this collection. -->
-          <button
-            v-if="canAddCustomView"
-            type="button"
-            class="h-8 w-8 flex items-center justify-center rounded bg-white text-slate-500 border border-slate-200 hover:bg-slate-50"
-            :title="t('collectionsView.addView')"
-            :aria-label="t('collectionsView.addView')"
-            data-testid="collection-view-add"
-            @click="addCustomView"
-          >
-            <span class="material-icons text-sm">add</span>
-          </button>
+          <!-- "+" — ask Claude to author a new custom view for this collection.
+               Opens a chooser (desktop vs phone target) when the host supports
+               remote views; otherwise seeds the desktop prompt directly. -->
+          <div v-if="canAddCustomView" ref="addMenuRef" class="relative">
+            <button
+              type="button"
+              class="h-8 w-8 flex items-center justify-center rounded bg-white text-slate-500 border border-slate-200 hover:bg-slate-50"
+              :title="t('collectionsView.addView')"
+              :aria-label="t('collectionsView.addView')"
+              :aria-expanded="addMenuOpen"
+              data-testid="collection-view-add"
+              @click="onAddViewClick"
+            >
+              <span class="material-icons text-sm">add</span>
+            </button>
+            <div
+              v-if="addMenuOpen"
+              class="absolute left-0 top-full mt-1 z-20 min-w-max rounded border border-slate-200 bg-white shadow-lg py-1"
+              data-testid="collection-view-add-menu"
+            >
+              <button
+                type="button"
+                class="w-full h-8 px-3 flex items-center gap-2 text-xs font-bold text-slate-600 hover:bg-slate-50"
+                data-testid="collection-view-add-desktop"
+                @click="addCustomView('desktop')"
+              >
+                <span class="material-icons text-sm">dashboard_customize</span>
+                <span>{{ t("collectionsView.addViewDesktop") }}</span>
+              </button>
+              <button
+                type="button"
+                class="w-full h-8 px-3 flex items-center gap-2 text-xs font-bold text-slate-600 hover:bg-slate-50"
+                data-testid="collection-view-add-mobile"
+                @click="addCustomView('mobile')"
+              >
+                <span class="material-icons text-sm">smartphone</span>
+                <span>{{ t("collectionsView.addViewMobile") }}</span>
+              </button>
+            </div>
+          </div>
           <!-- Gear — per-collection config (currently: manage/delete custom
                views). Standalone only, and only when there's a view to manage. -->
           <button
@@ -347,6 +378,7 @@
               :action-error="actionError"
               :action-pending="actionPending"
               :visible-actions="visibleActions"
+              :running-action-ids="viewingRunningActionIds"
               :live-record="liveRecord"
               :live-derived="liveDerived"
               :view-title="viewTitle"
@@ -647,6 +679,7 @@
         :action-error="actionError"
         :action-pending="actionPending"
         :visible-actions="visibleActions"
+        :running-action-ids="viewingRunningActionIds"
         :live-record="liveRecord"
         :live-derived="liveDerived"
         :view-title="viewTitle"
@@ -778,6 +811,7 @@ import {
   shortHexId,
   defangForPrompt,
   actionVisible,
+  agentActionRunKey,
   fieldVisible,
   resolveEnumColor,
   buildUpdatedRecord,
@@ -933,6 +967,33 @@ const inlineSavingRows = ref<Set<string>>(new Set());
 const actionPending = ref(false);
 const actionError = ref<string | null>(null);
 const collectionActionPending = ref(false);
+
+// In-flight `kind: "agent"` action run keys. The server's detail response
+// is the source of truth (its dispatch guard); a dispatch adds the key
+// optimistically BEFORE the POST, and the worker's completion ping
+// (publishCollectionChange) triggers the refetch that reconciles it.
+const runningActions = ref<Set<string>>(new Set());
+
+// Generation guard: bumped on every LOCAL runningActions mutation so a
+// detail response that started BEFORE the mutation can't clobber it — a
+// pre-dispatch snapshot would erase the optimistic key and strand the
+// button enabled while the worker runs (Codex + CodeRabbit on PR #2104).
+let runningActionsGen = 0;
+
+function mutateRunningActions(mutate: (next: Set<string>) => void): void {
+  runningActionsGen += 1;
+  const next = new Set(runningActions.value);
+  mutate(next);
+  runningActions.value = next;
+}
+
+/** Adopt a detail response's `runningActions` — only when no local
+ *  mutation happened while the response was in flight (stale snapshots
+ *  are dropped; the completion ping's refetch reconciles soon after). */
+function applyServerRunningActions(keys: string[] | undefined, genAtFetch: number): void {
+  if (runningActionsGen !== genAtFetch) return;
+  runningActions.value = new Set(keys ?? []);
+}
 const chatOpen = ref(false);
 const chatMessage = ref("");
 const chatInputEl = ref<HTMLTextAreaElement | null>(null);
@@ -1064,14 +1125,14 @@ function sortValueOf(field: FieldSpec, key: string, item: CollectionItem): SortV
 }
 
 /** Derived rows sort by their display type: money/number → numeric,
- *  date/datetime → epoch, anything else → the enriched value as a string. */
+ *  date → epoch, anything else → the enriched value as a string. */
 function derivedSortValue(field: FieldSpec, key: string, item: CollectionItem): SortValue {
-  const { display } = field;
+  const display = field.type === "derived" ? field.display : undefined;
   if (display === undefined || display === "number" || display === "money") {
     return numericSortValue(evaluateDerivedAgainstItem(field, key, item));
   }
   const enriched = collection.value ? render.deriveAll(collection.value.schema, item, render.refRecordCache.value) : item;
-  if (display === "date" || display === "datetime") return dateSortValue(enriched[key]);
+  if (display === "date") return dateSortValue(enriched[key]);
   return stringSortValue(enriched[key]);
 }
 
@@ -1189,20 +1250,39 @@ function showRefreshNote(message: string): void {
 /** Collection-level header actions. No `when` predicate (no record). */
 const collectionActions = computed<CollectionAction[]>(() => collection.value?.schema.collectionActions ?? []);
 
+/** True when a `kind: "agent"` action's hidden worker is in flight —
+ *  drives the button spinner + disable. Keys mirror the server's
+ *  dispatch guard via `agentActionRunKey`. */
+function isActionRunning(actionId: string, itemId?: string): boolean {
+  return runningActions.value.has(agentActionRunKey(actionId, itemId));
+}
+
 /** Run a collection-level action: ask the server to assemble the seed
- *  prompt (a progress summary of all records + the template), then start
- *  a new chat in the action's role with it. Generic — no domain knowledge. */
+ *  prompt (a progress summary of all records + the template). `kind:
+ *  "chat"` gets the seed back and starts a new chat; `kind: "agent"` is
+ *  dispatched server-side as a hidden worker — mark it running and let
+ *  the completion ping's refetch reconcile. Generic — no domain knowledge. */
 async function runCollectionAction(action: CollectionAction): Promise<void> {
   const current = collection.value;
-  if (!current || collectionActionPending.value) return;
+  if (!current || collectionActionPending.value || isActionRunning(action.id)) return;
+  // Optimistic key BEFORE the POST: a fast worker's completion ping can
+  // beat the POST's resolution, and adding the key afterwards would
+  // strand the spinner past the only refetch that could clear it.
+  const runKey = action.kind === "agent" ? agentActionRunKey(action.id) : null;
+  if (runKey) mutateRunningActions((next) => next.add(runKey));
   collectionActionPending.value = true;
   inlineError.value = null;
   const result = await cui.runCollectionAction(current.slug, action.id);
   collectionActionPending.value = false;
   if (!result.ok) {
+    // 409 = the server's dispatch guard CONFIRMED a worker is in flight
+    // (e.g. dispatched from another tab) — keep the key so the button
+    // stays disabled; drop it only for real launch failures.
+    if (runKey && result.status !== 409) mutateRunningActions((next) => next.delete(runKey));
     inlineError.value = result.error;
     return;
   }
+  if (result.data.dispatched) return; // key already set; the completion ping's refetch reconciles
   if (props.sendTextMessage) {
     props.sendTextMessage(result.data.prompt);
     return;
@@ -1241,20 +1321,28 @@ const visibleActions = computed<CollectionAction[]>(() => {
 });
 
 /** Run a schema-declared action on the open record: ask the server to
- *  assemble the seed prompt, then start a new chat in the action's
- *  role with it. Generic — no knowledge of what the action does. */
+ *  assemble the seed prompt. `kind: "chat"` gets the seed back and starts
+ *  a new chat; `kind: "agent"` is dispatched server-side as a hidden
+ *  worker — mark it running and let the completion ping's refetch
+ *  reconcile. Generic — no knowledge of what the action does. */
 async function runAction(action: CollectionAction): Promise<void> {
   if (!collection.value || !viewing.value) return;
   const itemId = String(viewing.value[collection.value.schema.primaryKey] ?? "");
-  if (!itemId) return;
+  if (!itemId || isActionRunning(action.id, itemId)) return;
+  // Optimistic key BEFORE the POST — see runCollectionAction.
+  const runKey = action.kind === "agent" ? agentActionRunKey(action.id, itemId) : null;
+  if (runKey) mutateRunningActions((next) => next.add(runKey));
   actionPending.value = true;
   actionError.value = null;
   const result = await cui.runItemAction(collection.value.slug, itemId, action.id);
   actionPending.value = false;
   if (!result.ok) {
+    // 409 = already running server-side — keep the key; see runCollectionAction.
+    if (runKey && result.status !== 409) mutateRunningActions((next) => next.delete(runKey));
     actionError.value = result.error;
     return;
   }
+  if (result.data.dispatched) return; // key already set; the completion ping's refetch reconciles
   // In a chat card we have a channel into the current session — send
   // the seed prompt there rather than spawning a new chat. Standalone
   // route mode has no such channel, so start a fresh chat in the
@@ -1265,6 +1353,17 @@ async function runAction(action: CollectionAction): Promise<void> {
   }
   appApi.startNewChat(result.data.prompt, result.data.role);
 }
+
+/** Ids of the open record's actions whose hidden worker is running — the
+ *  record panel renders those buttons with a spinner, disabled. */
+const viewingRunningActionIds = computed<string[]>(() => {
+  const current = collection.value;
+  const record = viewing.value;
+  if (!current || !record) return [];
+  const itemId = String(record[current.schema.primaryKey] ?? "");
+  if (!itemId) return [];
+  return (current.schema.actions ?? []).filter((action) => isActionRunning(action.id, itemId)).map((action) => action.id);
+});
 
 /** Open the chat modal, blanking any prior draft and focusing the input. */
 function openChat(): void {
@@ -1345,6 +1444,7 @@ async function loadCollection(slug: string): Promise<void> {
   collection.value = null;
   items.value = [];
   dataIssues.value = []; // never carry a previous collection's issues over
+  mutateRunningActions((next) => next.clear()); // ditto for another collection's spinners
   searchQuery.value = ""; // Reset search query on collection load
   // NOTE: the active column sort is NOT reset here — it's part of the view
   // state, so it must survive a refresh / edit reload and an embedded card
@@ -1352,6 +1452,7 @@ async function loadCollection(slug: string): Promise<void> {
   render.resetLinkedCaches();
   viewing.value = null;
   openDay.value = null; // never carry a previous collection's open day over
+  const runningGen = runningActionsGen;
   const result = await cui.fetchCollectionDetail(slug);
   loading.value = false;
   if (!result.ok) {
@@ -1369,6 +1470,7 @@ async function loadCollection(slug: string): Promise<void> {
   collection.value = result.data.collection;
   items.value = result.data.items;
   dataIssues.value = result.data.issues ?? [];
+  applyServerRunningActions(result.data.runningActions, runningGen);
   enumOriginallyEmpty.value = snapshotEmptyEnums(result.data.collection.schema, result.data.items);
   // Fan out to fetch each unique target collection so the table can
   // render ref values as display names (not slugs) and the form
@@ -1403,12 +1505,14 @@ async function loadCollection(slug: string): Promise<void> {
  *  fetch is a no-op (keep the current data) — a transient blip shouldn't blank a
  *  view the user is reading. */
 async function refreshItemsInPlace(slug: string): Promise<void> {
+  const runningGen = runningActionsGen;
   const result = await cui.fetchCollectionDetail(slug);
   // Bail if the fetch failed or the user switched collections mid-flight.
   if (!result.ok || activeSlug.value !== slug) return;
   collection.value = result.data.collection;
   items.value = result.data.items;
   dataIssues.value = result.data.issues ?? [];
+  applyServerRunningActions(result.data.runningActions, runningGen);
   enumOriginallyEmpty.value = snapshotEmptyEnums(result.data.collection.schema, result.data.items);
   await render.loadLinkedCollections(result.data.collection.schema, slug);
   if (activeSlug.value !== slug) return; // re-check after the await
@@ -1445,15 +1549,17 @@ function maybeAutoRefreshFeed(slug: string): void {
  *  and it'd be identical in every row). The detail modal and the edit
  *  form iterate the full `schema.fields` so embeds render there too. */
 // Fields shown as columns in the list table. Excludes `embed`
-// (display-only fixed record, no per-record value), `image` — a
-// per-row <img> fetches one file each, too expensive for a collection
-// with many records, and the image is shown in the detail view anyway —
-// and the primary key (an id is plumbing, not data: it identifies the
-// row via data-testid / ref links but doesn't earn a column).
+// (display-only fixed record, no per-record value), `backlinks` (a
+// whole reverse-ref sub-table can't live in a cell — detail view only),
+// `image` — a per-row <img> fetches one file each, too expensive for a
+// collection with many records, and the image is shown in the detail
+// view anyway — and the primary key (an id is plumbing, not data: it
+// identifies the row via data-testid / ref links but doesn't earn a
+// column).
 const listColumnFields = computed<[string, FieldSpec][]>(() =>
   collection.value
     ? Object.entries(collection.value.schema.fields).filter(
-        ([key, field]) => field.type !== "embed" && field.type !== "image" && key !== collection.value?.schema.primaryKey,
+        ([key, field]) => field.type !== "embed" && field.type !== "backlinks" && field.type !== "image" && key !== collection.value?.schema.primaryKey,
       )
     : [],
 );
@@ -1587,16 +1693,48 @@ function builtInViewOrTable(mode: CollectionViewMode): BuiltInViewMode {
  *  authored under feeds/<slug>/ and the seed prompt points there. */
 const canAddCustomView = computed<boolean>(() => Boolean(collection.value) && !embedded.value);
 
+// ── "+" add-view chooser (desktop vs phone target) ───────────────────
+const addMenuOpen = ref<boolean>(false);
+const addMenuRef = ref<HTMLElement | null>(null);
+
+/** Whether authoring a phone (remote app) view is worth offering — mirrors
+ *  the selector filter above: without the host's `fetchRemoteView` binding a
+ *  mobile view could be authored but never shown here. */
+const canAddMobileView = computed<boolean>(() => Boolean(cui.fetchRemoteView));
+
+/** "+" click: open the target chooser, or skip the one-item menu and seed
+ *  the desktop prompt directly when mobile views aren't available. */
+function onAddViewClick(): void {
+  if (!canAddMobileView.value) {
+    addCustomView("desktop");
+    return;
+  }
+  addMenuOpen.value = !addMenuOpen.value;
+}
+
+function closeAddMenuOnOutsideClick(event: MouseEvent): void {
+  if (!addMenuRef.value?.contains(event.target as Node)) addMenuOpen.value = false;
+}
+
+watch(addMenuOpen, (open) => {
+  if (open) document.addEventListener("mousedown", closeAddMenuOnOutsideClick);
+  else document.removeEventListener("mousedown", closeAddMenuOnOutsideClick);
+});
+
 /** Seed a chat asking Claude to author a new custom view for this collection.
  *  Reuses the same chat-seed path as collection actions — the host injects a
  *  templated prompt; Claude asks, authors the HTML, and registers it. The
  *  authoring base is source-aware: a feed lives under `feeds/<slug>/`, every
- *  other collection under the `data/skills/<slug>/` staging dir. */
-function addCustomView(): void {
+ *  other collection under the `data/skills/<slug>/` staging dir. The prompt
+ *  is target-aware: phone views follow the custom-view-remote contract and
+ *  register with `target: "mobile"`. */
+function addCustomView(target: "desktop" | "mobile"): void {
+  addMenuOpen.value = false;
   const current = collection.value;
   if (!current) return;
   const base = current.source === "feed" ? `feeds/${current.slug}` : `data/skills/${current.slug}`;
-  const prompt = t("collectionsView.addViewPrompt", { title: current.title, base });
+  const key = target === "mobile" ? "collectionsView.addMobileViewPrompt" : "collectionsView.addViewPrompt";
+  const prompt = t(key, { title: current.title, base });
   if (props.sendTextMessage) {
     props.sendTextMessage(prompt);
     return;
@@ -1700,11 +1838,12 @@ function openCreate(): void {
       boolTouched[key] = false;
     } else if (field.type === "table") {
       table[key] = [];
-    } else if (field.type !== "derived" && field.type !== "embed" && field.type !== "toggle") {
+    } else if (field.type !== "derived" && field.type !== "embed" && field.type !== "backlinks" && field.type !== "toggle") {
       text[key] = "";
     }
-    // derived (computed), embed (display-only, foreign record), and toggle
-    // (projection of an enum field) have no draft slot.
+    // derived (computed), embed (display-only, foreign record), backlinks
+    // (reverse refs owned by other records), and toggle (projection of an
+    // enum field) have no draft slot.
   }
   // Singleton collections fix the primary key to the schema-declared
   // value (e.g. "me") so the first Add can't pick an arbitrary id.
@@ -1748,7 +1887,7 @@ function openEdit(item: CollectionItem): void {
       table[key] = rows
         .filter((row): row is Record<string, unknown> => Boolean(row) && typeof row === "object" && !Array.isArray(row))
         .map((row) => rowFromItem(row, sub));
-    } else if (field.type !== "derived" && field.type !== "embed" && field.type !== "toggle") {
+    } else if (field.type !== "derived" && field.type !== "embed" && field.type !== "backlinks" && field.type !== "toggle") {
       text[key] = raw === undefined || raw === null ? "" : String(raw);
     }
   }
@@ -1972,19 +2111,18 @@ async function commitInlineEdit(item: CollectionItem, key: string, field: FieldS
 /** Whether a `toggle` field reads as checked: its projected enum field
  *  currently equals `onValue`. The toggle stores nothing itself. */
 function toggleChecked(item: CollectionItem, field: FieldSpec): boolean {
-  return field.field !== undefined && String(item[field.field] ?? "") === field.onValue;
+  return field.type === "toggle" && String(item[field.field] ?? "") === field.onValue;
 }
 
 /** Flip a `toggle`: write the projected enum field to `offValue` when
  *  currently checked, else `onValue`. Reuses the inline-edit PUT path
  *  (optimistic + rollback) — the toggle has no value of its own. */
 function commitToggle(item: CollectionItem, field: FieldSpec): void {
+  if (field.type !== "toggle" || !collection.value) return;
   const targetKey = field.field;
-  if (!targetKey || !collection.value) return;
   const enumField = collection.value.schema.fields[targetKey];
   if (!enumField) return;
   const next = toggleChecked(item, field) ? field.offValue : field.onValue;
-  if (next === undefined) return;
   void commitInlineEdit(item, targetKey, enumField, next);
 }
 
@@ -2183,6 +2321,7 @@ watch(
       view.value = (slug && readCollectionViewMode(slug)) || "table";
       anchorOverride.value = null;
       kanbanOverride.value = null;
+      addMenuOpen.value = false;
       // A sort belongs to a collection's own schema, so don't carry it across —
       // restore the new collection's stored (shared) sort instead.
       sortState.value = storedSortFor(slug);
@@ -2265,6 +2404,7 @@ onUnmounted(() => {
   changeUnsub = null;
   clearLiveRefreshTimer();
   if (refreshNoteTimer !== undefined) clearTimeout(refreshNoteTimer);
+  document.removeEventListener("mousedown", closeAddMenuOnOutsideClick);
 });
 
 // Embedded mode: report view/anchor changes so the chat card persists them
