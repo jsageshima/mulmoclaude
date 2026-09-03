@@ -4,6 +4,7 @@
 // edge so an ordering like "news fetch → journal → memory extraction"
 // runs in sequence within one tick.
 
+import type { MinimalLogger } from "@mulmoclaude/common";
 import { SCHEDULE_TYPES } from "@receptron/task-scheduler";
 
 const ONE_SECOND_MS = 1000;
@@ -38,11 +39,7 @@ function staggerStepMs(staggerMs: number, tickMs: number, count: number): number
 }
 
 /** Minimal logger the engine logs through. Absent one, runs silent. */
-export interface SchedulerLogger {
-  info: (message: string, data?: Record<string, unknown>) => void;
-  warn: (message: string, data?: Record<string, unknown>) => void;
-  error: (message: string, data?: Record<string, unknown>) => void;
-}
+export type SchedulerLogger = MinimalLogger;
 
 const NOOP_LOG: SchedulerLogger = { info: () => {}, warn: () => {}, error: () => {} };
 
@@ -67,9 +64,9 @@ export interface TaskDefinition {
 
 export interface TaskSummary {
   id: string;
-  description?: string;
+  description?: string | undefined;
   schedule: TaskSchedule;
-  dependsOn?: string;
+  dependsOn?: string | undefined;
 }
 
 export interface ITaskManager {
@@ -104,14 +101,44 @@ function isDue(now: Date, schedule: TaskSchedule, tickMs: number): boolean {
   }
 
   if (schedule.type === SCHEDULE_TYPES.daily) {
-    const [hours, minutes] = schedule.time.split(":").map(Number);
-    const targetMs = hours * ONE_HOUR_MS + minutes * ONE_MINUTE_MS;
+    const targetMs = dailyTargetMs(schedule.time);
+    if (targetMs === null) return false;
     const msSinceMidnight = now.getUTCHours() * ONE_HOUR_MS + now.getUTCMinutes() * ONE_MINUTE_MS + now.getUTCSeconds() * ONE_SECOND_MS;
     const rounded = Math.floor(msSinceMidnight / tickMs) * tickMs;
     return rounded === targetMs;
   }
 
   return false;
+}
+
+/** Milliseconds past UTC midnight for a `HH:MM` daily time, or null when the
+ *  string isn't that shape. `TaskSchedule.time` is a bare `string` on a
+ *  published package, so a host that skips its own validation must land on
+ *  "never due" rather than on a garbage firing time. */
+function dailyTargetMs(time: string): number | null {
+  const [hours, minutes] = time.split(":").map(Number);
+  if (hours === undefined || minutes === undefined) return null;
+  if (!Number.isFinite(hours) || !Number.isFinite(minutes)) return null;
+  return hours * ONE_HOUR_MS + minutes * ONE_MINUTE_MS;
+}
+
+/** The `time` of a daily schedule this manager can never fire, or null when the
+ *  schedule is fine. Returning the offending value (not a boolean) is what lets
+ *  the caller name it in the log. */
+function unfireableDailyTime(schedule: TaskSchedule): string | null {
+  if (schedule.type !== SCHEDULE_TYPES.daily) return null;
+  return dailyTargetMs(schedule.time) === null ? schedule.time : null;
+}
+
+/** Say out loud that this schedule can never fire. The task is still accepted —
+ *  `isDue` answers false forever, which is the safe outcome — but silence here
+ *  is what made "the task I scheduled has never run once" a bug with no
+ *  evidence anywhere to start from (#2765). Deliberately not a throw: a
+ *  consumer whose task has been quietly dead would get a boot crash instead. */
+function reportUnfireable(log: SchedulerLogger, taskId: string, schedule: TaskSchedule): void {
+  const time = unfireableDailyTime(schedule);
+  if (time === null) return;
+  log.error("daily time is not HH:MM — this task will never run", { id: taskId, time });
 }
 
 /** Split the due tasks into those that may run immediately and those gated
@@ -249,6 +276,7 @@ export function createTaskManager(options?: TaskManagerOptions): ITaskManager {
       if (registry.has(def.id)) {
         throw new Error(`[task-manager] Task "${def.id}" is already registered`);
       }
+      reportUnfireable(log, def.id, def.schedule);
       registry.set(def.id, def);
       log.info("registered", { id: def.id });
     },
@@ -256,6 +284,9 @@ export function createTaskManager(options?: TaskManagerOptions): ITaskManager {
     updateSchedule(taskId: string, schedule: TaskSchedule): boolean {
       const def = registry.get(taskId);
       if (!def) return false;
+      // Checked here as well as at registration: an override applied at run
+      // time (`applyScheduleOverride`) never passes through `registerTask`.
+      reportUnfireable(log, taskId, schedule);
       def.schedule = schedule;
       log.info("schedule updated", { id: taskId });
       return true;
@@ -269,7 +300,13 @@ export function createTaskManager(options?: TaskManagerOptions): ITaskManager {
 
     start() {
       if (timer) return;
-      timer = setInterval(onTick, tickMs);
+      // `onTick` guards re-entry but not failure — it has a `finally`, no
+      // `catch` — so handing it straight to setInterval let a rejected tick
+      // escape as an unhandled rejection, which the host turns into a process
+      // exit. The scheduler must outlive one bad tick.
+      timer = setInterval(() => {
+        onTick().catch((err: unknown) => log.error("tick failed", { error: String(err) }));
+      }, tickMs);
       log.info("started", { tickMs });
     },
 

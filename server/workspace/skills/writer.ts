@@ -17,6 +17,7 @@ import { projectSkillDir, projectSkillPath } from "./paths.js";
 import { isValidSlug } from "../../utils/slug.js";
 import { log } from "../../system/logger/index.js";
 import { writeFileAtomic } from "../../utils/files/index.js";
+import { isErrorWithCode } from "../../utils/types.js";
 
 export interface SaveSkillInput {
   /** Workspace root (typically `~/mulmoclaude`). */
@@ -35,20 +36,30 @@ export type SaveResult =
   | { kind: "missing-field"; field: "description" | "body" }
   | { kind: "exists"; name: string };
 
+// The slug + required-field checks shared by save and update. Returns
+// the error variant to return verbatim, or null when the input is
+// valid. Its variants are a subset of both SaveResult and UpdateResult.
+type SkillInputProblem = { kind: "invalid-slug"; slug: string } | { kind: "missing-field"; field: "description" | "body" };
+
+function validateSkillInput(input: SaveSkillInput): SkillInputProblem | null {
+  if (!isValidSlug(input.name)) return { kind: "invalid-slug", slug: input.name };
+  if (typeof input.description !== "string" || input.description.trim().length === 0) {
+    return { kind: "missing-field", field: "description" };
+  }
+  if (typeof input.body !== "string") {
+    return { kind: "missing-field", field: "body" };
+  }
+  return null;
+}
+
 /**
  * Write a new SKILL.md atomically. Refuses to overwrite — if the
  * skill already exists at either scope, returns `kind: "exists"`.
  */
 export async function saveProjectSkill(input: SaveSkillInput): Promise<SaveResult> {
+  const problem = validateSkillInput(input);
+  if (problem) return problem;
   const { workspaceRoot, name, description, body } = input;
-
-  if (!isValidSlug(name)) return { kind: "invalid-slug", slug: name };
-  if (typeof description !== "string" || description.trim().length === 0) {
-    return { kind: "missing-field", field: "description" };
-  }
-  if (typeof body !== "string") {
-    return { kind: "missing-field", field: "body" };
-  }
 
   // Conflict check across BOTH scopes — we don't want to shadow a
   // user-scope skill with the same name (project would silently
@@ -87,15 +98,9 @@ export type UpdateResult =
  * user-scope skills and rejects names that don't exist.
  */
 export async function updateProjectSkill(input: SaveSkillInput): Promise<UpdateResult> {
+  const problem = validateSkillInput(input);
+  if (problem) return problem;
   const { workspaceRoot, name, description, body } = input;
-
-  if (!isValidSlug(name)) return { kind: "invalid-slug", slug: name };
-  if (typeof description !== "string" || description.trim().length === 0) {
-    return { kind: "missing-field", field: "description" };
-  }
-  if (typeof body !== "string") {
-    return { kind: "missing-field", field: "body" };
-  }
 
   const existing = await discoverSkills({ workspaceRoot });
   const skill = existing.find((candidate) => candidate.name === name);
@@ -122,7 +127,7 @@ export interface DeleteSkillInput {
    *  guard consults. Real callers omit this and get the default
    *  `USER_SKILLS_DIR`; unit tests pass a temp dir to exercise the
    *  refusal path without touching the caller's home. */
-  userDir?: string;
+  userDir?: string | undefined;
 }
 
 export type DeleteResult =
@@ -155,8 +160,7 @@ export async function deleteProjectSkill(input: DeleteSkillInput): Promise<Delet
   } catch (err) {
     // ENOENT is fine — discovery may be stale. Anything else is
     // surfaced so the caller knows the delete didn't fully work.
-    const error = err as { code?: string };
-    if (error.code !== "ENOENT") throw err;
+    if (!isErrorWithCode(err) || err.code !== "ENOENT") throw err;
   }
   await rmdir(dir).catch(() => {
     // Dir may contain user-added files (e.g. the user dropped a

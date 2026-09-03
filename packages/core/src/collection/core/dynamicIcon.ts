@@ -6,13 +6,16 @@
 // (`packages/core/src/collection/server/dynamicIcon.ts`) loads the source
 // collection's records and calls these.
 
+import { fieldText } from "./fieldText";
 import { matchesWhere } from "./where";
 import type { CollectionFieldSpec, CollectionItem, CollectionSchema, DynamicIconSource, DynamicIconSpec } from "./schema";
 
 /** The record with the greatest `String(record[field])` (localeCompare) —
  *  ties keep the first-seen record (stable left-to-right `reduce`). */
+// Seedless `reduce` is safe here: the sole caller (selectDynamicRecord) returns
+// null on an empty pool before this line, so an empty pool never arrives.
 function latestByField(pool: CollectionItem[], field: string): CollectionItem {
-  return pool.reduce((latest, candidate) => (String(candidate[field] ?? "").localeCompare(String(latest[field] ?? "")) > 0 ? candidate : latest));
+  return pool.reduce((latest, candidate) => (fieldText(candidate[field]).localeCompare(fieldText(latest[field])) > 0 ? candidate : latest));
 }
 
 /** Reduce `records` to the one record that decides the effective icon, per
@@ -34,9 +37,10 @@ export function selectDynamicRecord(
 ): CollectionItem | null {
   const { where } = source;
   const pool = where ? records.filter((record) => matchesWhere(where, record, recordsById)) : records;
-  if (pool.length === 0) return null;
-  if (source.from === "first" || source.from === "when") return pool[0];
-  return orderBy ? latestByField(pool, orderBy) : pool[pool.length - 1];
+  const [first] = pool;
+  if (!first) return null;
+  if (source.from === "first" || source.from === "when") return first;
+  return orderBy ? latestByField(pool, orderBy) : (pool[pool.length - 1] ?? null);
 }
 
 /** Map a resolved source record to the effective icon: `spec.fallback`

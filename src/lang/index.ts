@@ -36,7 +36,7 @@ export const messages: Record<Locale, LocaleMessages> = {
 };
 
 export function isSupportedLocale(tag: string): tag is Locale {
-  return (SUPPORTED_LOCALES as readonly string[]).includes(tag);
+  return SUPPORTED_LOCALES.some((locale) => locale === tag);
 }
 
 // Match the full tag first (so `pt-BR` resolves exactly), then collapse
@@ -49,7 +49,7 @@ export function resolveLocale(tag: string): Locale | null {
   for (const supported of SUPPORTED_LOCALES) {
     if (supported.toLowerCase() === lower) return supported;
   }
-  const [primary] = lower.split("-");
+  const [primary = lower] = lower.split("-");
   if (isSupportedLocale(primary)) return primary;
   return SUPPORTED_LOCALES.find((locale) => locale.toLowerCase().startsWith(`${primary}-`)) ?? null;
 }

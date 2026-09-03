@@ -1,9 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { loadPluginFromCacheDir, isCacheValid, EXTRACT_MARKER, ensureInsideBase } from "../../server/plugins/runtime-loader.js";
+import { loadPluginFromCacheDir, isCacheValid, EXTRACT_MARKER, ensureInsideBase, resolveExecute, toPackageJson } from "../../server/plugins/runtime-loader.js";
+import { makeTempDir } from "../helpers/tempDir.js";
 
 interface FixtureOpts {
   exportsImport?: string;
@@ -23,7 +24,7 @@ interface FixtureOpts {
 }
 
 function makeFixture(opts: FixtureOpts = {}): string {
-  const dir = mkdtempSync(path.join(tmpdir(), "mulmo-runtime-loader-"));
+  const dir = makeTempDir("mulmo-runtime-loader-");
   if (opts.omitPackageJson) return dir;
   const entrySpec = opts.exportsImport ?? "./entry.js";
   let pkgRecord: Record<string, unknown>;
@@ -100,7 +101,7 @@ describe("loadPluginFromCacheDir", () => {
   });
 
   it("falls through exports → module → main when resolving entry path", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "mulmo-runtime-loader-fallback-"));
+    const dir = makeTempDir("mulmo-runtime-loader-fallback-");
     writeFileSync(
       path.join(dir, "package.json"),
       JSON.stringify({
@@ -121,7 +122,7 @@ describe("loadPluginFromCacheDir", () => {
   });
 
   it("returns null when no entry specifier resolvable", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "mulmo-runtime-loader-noentry-"));
+    const dir = makeTempDir("mulmo-runtime-loader-noentry-");
     writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "@x/empty", version: "1.0.0" }));
     const plugin = await loadPluginFromCacheDir("@x/empty", "1.0.0", dir);
     assert.equal(plugin, null);
@@ -166,7 +167,7 @@ describe("loadPluginFromCacheDir", () => {
   });
 
   it("isCacheValid: false on a directory missing the completion marker (partial extract)", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "mulmo-runtime-cache-partial-"));
+    const dir = makeTempDir("mulmo-runtime-cache-partial-");
     writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "@x/half", version: "1.0.0" }));
     // No EXTRACT_MARKER → cache is partial / invalid even though the
     // directory exists. This is what stops a sticky broken cache.
@@ -174,13 +175,83 @@ describe("loadPluginFromCacheDir", () => {
   });
 
   it("isCacheValid: true once the completion marker is present", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "mulmo-runtime-cache-complete-"));
+    const dir = makeTempDir("mulmo-runtime-cache-complete-");
     writeFileSync(path.join(dir, EXTRACT_MARKER), "");
     assert.equal(isCacheValid(dir), true);
   });
 
+  // Proto-key regression (#2319): `definitionName` is a plugin-controlled
+  // `TOOL_DEFINITION.name`. A bare `carrier[definitionName]` for a proto name
+  // resolves to an Object.prototype function, DEFEATING the `typeof !==
+  // "function"` gate — a plugin exporting no matching handler gets `Object` /
+  // `Object.prototype.toString` registered and dispatched instead of null.
+  describe("resolveExecute — prototype-key guard", () => {
+    // `__proto__` resolves to Object.prototype (an object), already caught by the
+    // typeof gate; the callable Object.prototype functions are the real hazard.
+    for (const proto of ["constructor", "toString", "valueOf", "hasOwnProperty"]) {
+      it(`returns null for the prototype key "${proto}" on a carrier that does not own it`, () => {
+        assert.equal(resolveExecute({}, proto, false), null);
+      });
+    }
+
+    it("returns null for a normal unexported name", () => {
+      assert.equal(resolveExecute({}, "myTool", false), null);
+    });
+
+    it("returns the legacy handler a carrier actually exports", () => {
+      const handler = () => undefined;
+      assert.equal(resolveExecute({ myTool: handler }, "myTool", false), handler);
+    });
+
+    it("returns a handler legitimately exported under a proto-collision name (boundary)", () => {
+      const handler = () => "real";
+      assert.equal(resolveExecute({ toString: handler }, "toString", false), handler);
+    });
+
+    it("wraps a factory handler so the dispatch route's `context` arg is dropped", () => {
+      const seen: unknown[][] = [];
+      const execute = resolveExecute({ myTool: (...args: unknown[]) => seen.push(args) }, "myTool", true);
+      assert.ok(execute);
+      execute({ ctx: true }, { a: 1 });
+      assert.deepEqual(seen, [[{ a: 1 }]]);
+    });
+
+    for (const notAFunction of [undefined, null, 42, "handler", { call: true }, []]) {
+      it(`returns null when the exported value is ${JSON.stringify(notAFunction) ?? "undefined"} rather than a function`, () => {
+        assert.equal(resolveExecute({ myTool: notAFunction }, "myTool", false), null);
+      });
+    }
+  });
+
+  // `package.json` is plugin-authored, so every field the loader reads has to
+  // survive being the wrong type. Before #2692 the parsed JSON was asserted
+  // straight to `PackageJson`, which let a non-string `main` reach `path.join`.
+  describe("toPackageJson", () => {
+    it("keeps the string fields the entry resolver reads", () => {
+      const pkg = toPackageJson({ name: "@x/p", version: "1.2.3", main: "./m.js", module: "./esm.js" });
+      assert.deepEqual(pkg, { name: "@x/p", version: "1.2.3", exports: undefined, main: "./m.js", module: "./esm.js" });
+    });
+
+    it("drops non-string values instead of letting them pose as strings", () => {
+      const pkg = toPackageJson({ name: 42, version: null, main: { nested: true }, module: ["./a.js"] });
+      assert.deepEqual(pkg, { name: undefined, version: undefined, exports: undefined, main: undefined, module: undefined });
+    });
+
+    it("passes `exports` through unnarrowed so every legal Node.js shape survives", () => {
+      assert.deepEqual(toPackageJson({ exports: "./e.js" })?.exports, "./e.js");
+      assert.deepEqual(toPackageJson({ exports: ["./a.js", "./b.js"] })?.exports, ["./a.js", "./b.js"]);
+      assert.deepEqual(toPackageJson({ exports: { ".": { import: "./e.js" } } })?.exports, { ".": { import: "./e.js" } });
+    });
+
+    for (const notAnObject of [null, 42, "pkg", [], true]) {
+      it(`returns null for a package.json parsing to ${JSON.stringify(notAnObject) ?? "null"}`, () => {
+        assert.equal(toPackageJson(notAnObject), null);
+      });
+    }
+  });
+
   it("returns null when entry file is missing on disk", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "mulmo-runtime-loader-missing-entry-"));
+    const dir = makeTempDir("mulmo-runtime-loader-missing-entry-");
     writeFileSync(
       path.join(dir, "package.json"),
       JSON.stringify({

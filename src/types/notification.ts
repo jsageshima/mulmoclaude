@@ -25,16 +25,6 @@ export const NOTIFICATION_KINDS = {
 
 export type NotificationKind = (typeof NOTIFICATION_KINDS)[keyof typeof NOTIFICATION_KINDS];
 
-export const NOTIFICATION_ICONS: Record<NotificationKind, string> = {
-  todo: "check_circle",
-  scheduler: "event",
-  agent: "smart_toy",
-  journal: "auto_stories",
-  push: "notifications",
-  bridge: "chat",
-  system: "warning",
-};
-
 export const NOTIFICATION_ACTION_TYPES = {
   navigate: "navigate",
   none: "none",
@@ -92,9 +82,9 @@ export type NotificationAction =
  *  client is on. Other notification kinds may opt in later. */
 export interface NotificationI18n {
   titleKey: string;
-  titleParams?: Readonly<Record<string, string | number | readonly string[]>>;
-  bodyKey?: string;
-  bodyParams?: Readonly<Record<string, string | number | readonly string[]>>;
+  titleParams?: Readonly<Record<string, string | number | readonly string[]>> | undefined;
+  bodyKey?: string | undefined;
+  bodyParams?: Readonly<Record<string, string | number | readonly string[]>> | undefined;
 }
 
 export interface NotificationPayload {

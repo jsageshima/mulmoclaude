@@ -5,6 +5,8 @@
 // Domain-free: the host compares the stringified record value against
 // the allowed set with no knowledge of what the field means.
 
+import { fieldTextOrNull } from "./fieldText";
+
 /** A `when` predicate: render only when the open record's `field`
  *  (stringified) is one of `in`. Shared shape for action buttons and
  *  conditionally visible fields. */
@@ -22,21 +24,28 @@ export interface WhenPredicate {
  *  lacks the status. */
 export function whenMatches(when: WhenPredicate | undefined, record: Record<string, unknown>): boolean {
   if (!when) return true;
-  const value = record[when.field];
-  if (value === undefined || value === null) return false;
-  return when.in.includes(String(value));
+  // `fieldTextOrNull` rather than `String(...)`: an array/object field would
+  // stringify to "[object Object]" and could match a `when.in` entry by
+  // accident. No text ⇒ no match, same as an absent field.
+  const text = fieldTextOrNull(record[when.field]);
+  if (text === null) return false;
+  return when.in.includes(text);
 }
 
-/** Minimal shape this helper needs from an action — just its optional
- *  `when` predicate. Accepts the full CollectionAction too. */
+/** Minimal shape this helper needs from an action — the optional state
+ *  gate, whichever name its kind uses: `when` on the seeded kinds
+ *  (chat/agent), `require` on mutate. Accepts the full CollectionAction
+ *  union (each variant declares at most one of the two). */
 export interface ActionWithWhen {
-  when?: WhenPredicate;
+  when?: WhenPredicate | undefined;
+  require?: WhenPredicate | undefined;
 }
 
-/** True when the action's button should render against `record`
- *  (see whenMatches). */
+/** True when the action's button should render against `record` — and,
+ *  server-side, whether it may RUN (visibility is the authorization
+ *  rule, for every kind). */
 export function actionVisible(action: ActionWithWhen, record: Record<string, unknown>): boolean {
-  return whenMatches(action.when, record);
+  return whenMatches(action.when ?? action.require, record);
 }
 
 /** The run key naming one in-flight `kind: "agent"` action button —
@@ -52,7 +61,7 @@ export function agentActionRunKey(actionId: string, itemId?: string): string {
 /** Minimal shape this helper needs from a field spec — just its
  *  optional `when` predicate. Accepts the full FieldSpec too. */
 export interface FieldWithWhen {
-  when?: WhenPredicate;
+  when?: WhenPredicate | undefined;
 }
 
 /** True when the field should render against `record`. A field with

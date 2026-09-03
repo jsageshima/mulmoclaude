@@ -40,17 +40,22 @@ export {
   type RegistryListResponse,
   type RegistryImportResponse,
 } from "./uiContext";
+export { useCollectionUi, useCollectionUiGetter, provideCollectionScope, resolveScopedCollectionUi, resetScopedCollectionUi } from "./scopedUi";
 export { useCollectionRendering, type CollectionRendering } from "./useCollectionRendering";
 export {
   readCollectionViewMode,
   writeCollectionViewMode,
   readCollectionSort,
   writeCollectionSort,
+  readCollectionFlagFilters,
+  writeCollectionFlagFilters,
   customViewKey,
   applicableViewModes,
   type CollectionViewMode,
   type BuiltInViewMode,
   type CustomViewMode,
+  type FlagFilterMode,
+  type FlagFilterState,
 } from "./collectionViewMode";
 export { default as CollectionRecordModal } from "./components/CollectionRecordModal.vue";
 export { default as CollectionEmbedView } from "./components/CollectionEmbedView.vue";

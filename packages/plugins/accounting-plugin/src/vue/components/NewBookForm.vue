@@ -63,11 +63,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from "vue";
 import { useAccountingI18n } from "../lang";
-import { createBook, type BookSummary } from "../api";
+import { useAccountingApi, type BookSummary } from "../api";
 import {
   SUPPORTED_CURRENCY_CODES,
   localizedCurrencyName,
   SUPPORTED_COUNTRY_CODES,
+  isSupportedCountryCode,
   localizedCountryName,
   type SupportedCountryCode,
   DEFAULT_FISCAL_YEAR_END,
@@ -76,13 +77,15 @@ import {
   type FiscalYearEnd,
 } from "../../shared";
 
+const api = useAccountingApi();
+
 const { t, locale } = useAccountingI18n();
 
 function regionFromLocaleTag(tag: string): SupportedCountryCode | "" {
   try {
     const { region } = new Intl.Locale(tag).maximize();
-    if (region && (SUPPORTED_COUNTRY_CODES as readonly string[]).includes(region)) {
-      return region as SupportedCountryCode;
+    if (isSupportedCountryCode(region)) {
+      return region;
     }
   } catch {
     /* fall through */
@@ -201,7 +204,7 @@ async function onSubmit(): Promise<void> {
     // empty string is the dropdown's "(choose a country)" sentinel
     // and must not land on disk as a literal "" value.
     const pickedCountry: SupportedCountryCode | undefined = country.value === "" ? undefined : country.value;
-    const result = await createBook({
+    const result = await api.createBook({
       name: name.value.trim(),
       currency: currency.value,
       country: pickedCountry,

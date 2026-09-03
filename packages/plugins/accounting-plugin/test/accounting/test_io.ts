@@ -21,7 +21,7 @@ import {
   writeConfig,
   writeSnapshot,
 } from "../../src/server/io.js";
-import type { JournalEntry } from "../../src/server/types.js";
+import type { JournalEntry } from "../../src/shared/types.js";
 
 const created: string[] = [];
 function makeTmp(): string {
@@ -75,9 +75,13 @@ describe("config.json", () => {
     };
     await writeConfig(legacy as never, root);
     const read = await readConfig(root);
-    assert.equal(read?.books[0].fiscalYearEnd, 3); // "Q1" → March close
-    assert.equal(read?.books[1].fiscalYearEnd, 8); // already a month — untouched
-    assert.equal(read?.books[2].fiscalYearEnd, undefined); // absent stays absent
+    const [legacyBook, modernBook, unsetBook] = read?.books ?? [];
+    assert.ok(legacyBook);
+    assert.ok(modernBook);
+    assert.ok(unsetBook);
+    assert.equal(legacyBook.fiscalYearEnd, 3); // "Q1" → March close
+    assert.equal(modernBook.fiscalYearEnd, 8); // already a month — untouched
+    assert.equal(unsetBook.fiscalYearEnd, undefined); // absent stays absent
   });
 });
 
@@ -103,8 +107,12 @@ describe("journal append + read", () => {
     const may = await readJournalMonth("default", "2026-05", root);
     assert.equal(apr.entries.length, 2);
     assert.equal(may.entries.length, 1);
-    assert.equal(apr.entries[0].id, "entry-a");
-    assert.equal(may.entries[0].id, "entry-c");
+    const [firstApr] = apr.entries;
+    const [firstMay] = may.entries;
+    assert.ok(firstApr);
+    assert.ok(firstMay);
+    assert.equal(firstApr.id, "entry-a");
+    assert.equal(firstMay.id, "entry-c");
   });
   it("survives many appends (no torn writes)", async () => {
     const root = makeTmp();
@@ -131,6 +139,57 @@ describe("journal append + read", () => {
     assert.equal(result.entries.length, 1);
     assert.equal(result.skipped, 1);
   });
+  it("skips lines that parse as JSON but aren't journal entries", async () => {
+    const root = makeTmp();
+    await ensureBookDir("default", root);
+    await appendJournal("default", sampleEntry("2026-04-01", "good"), root);
+    const fsModule = await import("node:fs/promises");
+    const file = path.join(root, "data/accounting/books/default/journal/2026-04.jsonl");
+    const existing = await fsModule.readFile(file, "utf-8");
+    // Each of these used to be admitted as a `JournalEntry`, and the one
+    // without `lines` then crashed `aggregateBalances` with "entry.lines is
+    // not iterable" — taking the whole book's reports down over one bad line.
+    const bogus = [
+      "null",
+      "[1,2,3]",
+      '"hello"',
+      JSON.stringify({ id: "x", date: "2026-04-02", kind: "normal", createdAt: "t" }),
+      JSON.stringify({ ...sampleEntry("2026-04-03", "y"), kind: "weird" }),
+    ];
+    await fsModule.writeFile(file, existing + bogus.map((line) => `${line}\n`).join(""));
+    const result = await readJournalMonth("default", "2026-04", root);
+    assert.deepEqual(
+      result.entries.map((entry) => entry.id),
+      ["good"],
+    );
+    assert.equal(result.skipped, bogus.length);
+  });
+  it("keeps every entry shape the plugin itself writes", async () => {
+    const root = makeTmp();
+    await ensureBookDir("default", root);
+    const fsModule = await import("node:fs/promises");
+    const file = path.join(root, "data/accounting/books/default/journal/2026-04.jsonl");
+    await fsModule.mkdir(path.dirname(file), { recursive: true });
+    const kept = [
+      { id: "marker", date: "2026-04-02", kind: "void-marker", lines: [], createdAt: "t", voidedEntryId: "a", voidReason: "typo" },
+      { id: "opening", date: "2026-04-03", kind: "opening", lines: [{ accountCode: "1000", debit: 1 }], createdAt: "t" },
+      {
+        id: "taxed",
+        date: "2026-04-04",
+        kind: "normal",
+        lines: [{ accountCode: "1400", credit: 1, memo: "m", taxRegistrationId: "T1" }],
+        createdAt: "t",
+        replacesEntryId: "opening",
+      },
+    ];
+    await fsModule.writeFile(file, kept.map((entry) => `${JSON.stringify(entry)}\n`).join(""));
+    const result = await readJournalMonth("default", "2026-04", root);
+    assert.deepEqual(
+      result.entries.map((entry) => entry.id),
+      ["marker", "opening", "taxed"],
+    );
+    assert.equal(result.skipped, 0);
+  });
   it("listJournalPeriods returns sorted YYYY-MM list", async () => {
     const root = makeTmp();
     await ensureBookDir("default", root);
@@ -155,8 +214,13 @@ describe("journal append + read", () => {
     await appendJournal("default", entry, root);
     const apr = await readJournalMonth("default", "2026-04", root);
     assert.equal(apr.entries.length, 1);
-    assert.equal(apr.entries[0].lines[0].taxRegistrationId, "T1234567890123");
-    assert.equal(apr.entries[0].lines[1].taxRegistrationId, undefined);
+    const [storedEntry] = apr.entries;
+    assert.ok(storedEntry);
+    const [taxedLine, plainLine] = storedEntry.lines;
+    assert.ok(taxedLine);
+    assert.ok(plainLine);
+    assert.equal(taxedLine.taxRegistrationId, "T1234567890123");
+    assert.equal(plainLine.taxRegistrationId, undefined);
     // The on-disk JSONL must not carry a "taxRegistrationId":""
     // sentinel for the line that didn't set it — JSON.stringify
     // drops undefined keys, which is the contract callers rely on

@@ -81,16 +81,31 @@ async function serverLog(namespace, message, options = {}) {
   await safePost(req, LOG_TIMEOUT_MS);
 }
 
+// packages/common/dist/index.js
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 // server/workspace/hooks/shared/stdin.ts
+var isOptionalRecord = (value) => value === void 0 || isRecord(value);
+function isHookPayload(value) {
+  return isRecord(value) && isOptionalRecord(value.tool_input) && isOptionalRecord(value.tool_response);
+}
+function chunkToBuffer(chunk) {
+  if (typeof chunk === "string") return Buffer.from(chunk);
+  if (Buffer.isBuffer(chunk)) return chunk;
+  return Buffer.alloc(0);
+}
 async function readHookPayload() {
   const chunks = [];
   for await (const chunk of process.stdin) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    chunks.push(chunkToBuffer(chunk));
   }
   const raw = Buffer.concat(chunks).toString("utf-8");
   if (!raw.trim()) return null;
   try {
-    return JSON.parse(raw);
+    const parsed = JSON.parse(raw);
+    return isHookPayload(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -126,7 +141,7 @@ async function handleConfigRefresh(payload) {
   await safePost(req);
 }
 
-// packages/core/dist/collection/paths.js
+// packages/core/dist/templatePath-k_WNbL_Q.js
 var TEMPLATES_PREFIX = "templates/";
 function isSafeTemplatePath(value) {
   if (value.length === 0 || value.includes("\\") || value.startsWith("/")) return false;
@@ -137,8 +152,8 @@ function isSafeActionTemplatePath(value) {
 }
 
 // packages/core/dist/skill-bridge/index.js
-import path3 from "node:path";
 import { mkdirSync, readFileSync as readFileSync2, renameSync, rmSync, writeFileSync } from "node:fs";
+import path3 from "node:path";
 var DATA_SKILLS_DIR = path3.join("data", "skills");
 var CLAUDE_SKILLS_DIR = path3.join(".claude", "skills");
 var SKILL_FILENAME = "SKILL.md";
@@ -160,9 +175,8 @@ function bridgeTargetFromDataPath(workspaceRoot2, filePath) {
   const staging = path3.join(workspaceRoot2, DATA_SKILLS_DIR);
   const rel = path3.relative(staging, filePath);
   if (!rel || rel.startsWith("..") || path3.isAbsolute(rel)) return null;
-  const segments = rel.split(path3.sep);
-  if (segments.length < 2) return null;
-  const [slug, ...relSegments] = segments;
+  const [slug, ...relSegments] = rel.split(path3.sep);
+  if (!slug || relSegments.length === 0) return null;
   if (!SLUG_RE.test(slug)) return null;
   if (!isAllowlisted(relSegments)) return null;
   return {
@@ -173,7 +187,7 @@ function bridgeTargetFromDataPath(workspaceRoot2, filePath) {
 function slugFromRmCommand(command) {
   const match = RM_RE.exec(command);
   if (!match) return null;
-  const [, flags, slug] = match;
+  const [, flags = "", slug = ""] = match;
   if (!RECURSIVE_FLAG_RE.test(flags)) return null;
   return SLUG_RE.test(slug) ? slug : null;
 }
@@ -201,14 +215,17 @@ function mirrorSkillDelete(workspaceRoot2, slug) {
   return { dest };
 }
 
-// server/utils/errors.ts
+// packages/core/dist/dist-D8zokgGo.js
+function isRecord2(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function hasStringProp(value, key) {
+  return isRecord2(value) && typeof value[key] === "string";
+}
 function errorMessage(err, fallback) {
   if (err instanceof Error) return err.message;
-  if (err !== null && typeof err === "object") {
-    const obj = err;
-    if (typeof obj.details === "string" && obj.details) return obj.details;
-    if (typeof obj.message === "string" && obj.message) return obj.message;
-  }
+  if (hasStringProp(err, "details") && err.details) return err.details;
+  if (hasStringProp(err, "message") && err.message) return err.message;
   if (fallback !== void 0) return fallback;
   return String(err);
 }

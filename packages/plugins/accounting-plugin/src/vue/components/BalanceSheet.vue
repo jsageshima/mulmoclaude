@@ -7,7 +7,7 @@
           :value="selectedShortcut"
           class="h-8 px-2 rounded border border-gray-300 text-sm bg-white"
           data-testid="accounting-bs-shortcut"
-          @change="onShortcutChange(($event.target as HTMLSelectElement).value)"
+          @change="onShortcutChange"
         >
           <option value="" hidden></option>
           <option value="thisMonth">{{ t("pluginAccounting.balanceSheet.thisMonth") }}</option>
@@ -75,7 +75,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { useAccountingI18n } from "../lang";
-import { getBalanceSheet, type BalanceSheet } from "../api";
+import { useAccountingApi, type BalanceSheet } from "../api";
 import {
   formatAmount as formatAmountWithCurrency,
   decemberOfPreviousYearString,
@@ -84,6 +84,8 @@ import {
   previousMonthString,
 } from "../../shared";
 import { useLatestRequest } from "./useLatestRequest";
+
+const api = useAccountingApi();
 
 const { t } = useAccountingI18n();
 
@@ -161,7 +163,10 @@ const selectedShortcut = computed<SelectedShortcut>(() => {
   return "";
 });
 
-function onShortcutChange(raw: string): void {
+function onShortcutChange(event: Event): void {
+  const { target } = event;
+  if (!(target instanceof HTMLSelectElement)) return;
+  const raw = target.value;
   const now = new Date();
   if (raw === "thisMonth") period.value = localMonthString(now);
   else if (raw === "lastMonth") period.value = previousMonthString(now);
@@ -174,7 +179,7 @@ async function refresh(): Promise<void> {
   loading.value = true;
   error.value = null;
   try {
-    const result = await getBalanceSheet({ kind: "month", period: period.value }, props.bookId);
+    const result = await api.getBalanceSheet({ kind: "month", period: period.value }, props.bookId);
     if (!isCurrent(token)) return;
     if (!result.ok) {
       error.value = result.error;

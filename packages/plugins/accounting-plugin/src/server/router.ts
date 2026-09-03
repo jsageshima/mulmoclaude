@@ -11,6 +11,9 @@
 // identical state changes.
 
 import { Router, Request, Response } from "express";
+import { isRecord, isUnknownArray } from "@mulmoclaude/common";
+
+import { describeEntry, optionalRecord, optionalReportPeriod, optionalString } from "./bodyFields.js";
 
 import {
   AccountingError,
@@ -31,18 +34,20 @@ import {
   upsertAccount,
   voidEntry,
 } from "./service.js";
-import type { BookSummary } from "./types.js";
+import type { BookSummary } from "../shared/types.js";
 import { ACCOUNTING_ACTIONS, ACCOUNTING_API } from "../shared";
-import { log } from "./context.js";
-import { asyncHandler } from "./http.js";
+import { channelScopeFor, isProjectScopedHost, log } from "./context.js";
+import { asyncHandler, type ErrorBody } from "./http.js";
 
-interface AccountingActionBody {
+export interface AccountingActionBody {
   action: string;
   [key: string]: unknown;
 }
 
-interface AccountingErrorResponse {
-  error: string;
+/** `ErrorBody` plus the structured detail this router attaches to a failed
+ *  dispatch (see the `err.details` send below) — a superset, not a rival
+ *  declaration of the same shape. */
+interface AccountingErrorResponse extends ErrorBody {
   details?: unknown;
 }
 
@@ -55,47 +60,82 @@ interface AccountingErrorResponse {
 interface OpenBookToolResult {
   kind: "accounting-app";
   bookId: string;
-  initialTab?: string;
+  initialTab?: string | undefined;
   /** Same shape getBooks returns — included so an LLM that calls
    *  openBook doesn't need a follow-up getBooks round-trip to learn
    *  what other books exist before its next action. */
   books: BookSummary[];
+  /** The host's OPAQUE scope id for the root this book lives under, so
+   *  the mounted card fetches ITS OWN project rather than whatever the
+   *  host has selected when it renders.
+   *
+   *  `null` is a real answer on a project-scoped host — the default root
+   *  — and is spelled out rather than omitted, because an ABSENT field
+   *  means "resolve the host's active project at mount" and a host that
+   *  switches project between the tool result and the render would then
+   *  point a default-root card at the new one. The field is absent only
+   *  on a host that declared no scoping at all, which keeps a
+   *  single-root envelope byte-identical to what it has always been.
+   *
+   *  Stamped by the SERVER from the resolved root — it is never read
+   *  off the request body, so the model cannot pick a project. */
+  scope?: string | null;
 }
 
 type ActionRest = Omit<AccountingActionBody, "action">;
-type ActionHandler = (rest: ActionRest) => Promise<unknown>;
+/** `root` is the workspace root this request resolved to — `undefined`
+ *  means "the host's configured one", the single-root path. Every
+ *  handler MUST pass it on to the service layer: under a multi-root
+ *  host a dropped root is not an error but a silent read or write
+ *  against the wrong project. */
+type ActionHandler = (rest: ActionRest, root: string | undefined) => Promise<unknown>;
 
 // Each action is a tiny adapter that pulls the typed slice it needs
-// out of the loosely-typed body. Validation of the slice shape
-// itself lives inside the service layer (validateEntry,
-// validateOpening) so the adapters can stay one-liners.
+// out of the loosely-typed body. Parsing of the slice shape itself
+// lives inside the service layer (parseEntry, parseOpening,
+// parseAccountInput) so the adapters can stay one-liners.
 
-async function handleOpenBook(rest: ActionRest): Promise<OpenBookToolResult> {
+async function handleOpenBook(rest: ActionRest, root: string | undefined): Promise<OpenBookToolResult> {
   // openBook requires an explicit `bookId` that resolves to an
   // existing book. On a fresh workspace the LLM is expected to
   // call `createBook` first and then `openBook` with the new id.
   if (typeof rest.bookId !== "string" || rest.bookId === "") {
     throw new AccountingError(400, "openBook: bookId is required. Call 'getBooks' to enumerate, or 'createBook' first on a fresh workspace.");
   }
-  const list = await listBooks();
+  const list = await listBooks(root);
   if (!list.books.some((book) => book.id === rest.bookId)) {
     throw new AccountingError(404, `openBook: book ${JSON.stringify(rest.bookId)} not found`);
   }
   const initialTab = typeof rest.initialTab === "string" ? rest.initialTab : undefined;
-  return { kind: "accounting-app", bookId: rest.bookId, initialTab, books: list.books };
+  const scopeField = isProjectScopedHost() ? { scope: channelScopeFor(root) } : {};
+  return { kind: "accounting-app", bookId: rest.bookId, initialTab, books: list.books, ...scopeField };
 }
 
-async function handleGetReport(rest: ActionRest): Promise<unknown> {
-  const kind = String(rest.kind ?? "");
-  const periodInput = rest.period as { kind: "month"; period: string } | { kind: "range"; from: string; to: string } | undefined;
-  const bookId = rest.bookId as string | undefined;
+async function handleGetReport(rest: ActionRest, root: string | undefined): Promise<unknown> {
+  const kind = typeof rest.kind === "string" ? rest.kind : "";
+  const periodInput = optionalReportPeriod(rest.period);
+  const bookId = optionalString(rest.bookId);
+  // A period that is present but malformed reads as absent, so it
+  // lands on this same message rather than reaching the report
+  // builders as `${undefined}-01`. Spell the accepted shapes out —
+  // the LLM repairs its own payload from this text.
+  const periodRequired = (label: string) =>
+    new AccountingError(400, `${label}: period is required — { kind: "month", period: "YYYY-MM" } or { kind: "range", from: "YYYY-MM-DD", to: "YYYY-MM-DD" }`);
+  // `ledger` treats an absent period as "full history", which would turn a
+  // period the caller DID send but got wrong into a silently wider answer
+  // than they asked for. Sent-but-unusable is an error for every kind (#2765).
+  // `null` counts as NOT sent: it is how a JSON caller spells "I am not using
+  // this optional field", and rejecting it would break ledger calls that work
+  // today.
+  const periodSent = rest.period !== undefined && rest.period !== null;
+  if (periodSent && !periodInput) throw periodRequired(`getReport ${kind || "(no kind)"}`);
   if (kind === "balance") {
-    if (!periodInput) throw new AccountingError(400, "getReport balance: period is required");
-    return getBalanceSheetReport({ bookId, period: periodInput });
+    if (!periodInput) throw periodRequired("getReport balance");
+    return getBalanceSheetReport({ bookId, period: periodInput }, root);
   }
   if (kind === "pl") {
-    if (!periodInput) throw new AccountingError(400, "getReport pl: period is required");
-    return getProfitLossReport({ bookId, period: periodInput });
+    if (!periodInput) throw periodRequired("getReport pl");
+    return getProfitLossReport({ bookId, period: periodInput }, root);
   }
   if (kind === "ledger") {
     // period is optional for ledger — full-history view from the
@@ -105,85 +145,100 @@ async function handleGetReport(rest: ActionRest): Promise<unknown> {
     if (typeof rest.accountCode !== "string" || rest.accountCode === "") {
       throw new AccountingError(400, "getReport ledger: accountCode is required");
     }
-    return getLedgerReport({ bookId, accountCode: rest.accountCode, period: periodInput });
+    return getLedgerReport({ bookId, accountCode: rest.accountCode, period: periodInput }, root);
   }
   throw new AccountingError(400, `getReport: unknown kind ${JSON.stringify(kind)}`);
 }
 
 const ACTION_HANDLERS: Record<string, ActionHandler> = {
   [ACCOUNTING_ACTIONS.openBook]: handleOpenBook,
-  [ACCOUNTING_ACTIONS.getBooks]: () => listBooks(),
-  [ACCOUNTING_ACTIONS.createBook]: async (rest) => {
+  [ACCOUNTING_ACTIONS.getBooks]: (_rest, root) => listBooks(root),
+  [ACCOUNTING_ACTIONS.createBook]: async (rest, root) => {
     // Surface bookId at the top level so the dispatch envelope's
     // `data` carries it like every other write action — the View
     // uses it to preselect the new book on mount.
-    const result = await createBook({
-      name: String(rest.name ?? ""),
-      currency: typeof rest.currency === "string" ? rest.currency : undefined,
-      country: typeof rest.country === "string" ? rest.country : undefined,
-      // Passed through raw — the service coerces + validates it (number,
-      // numeric string, or a legacy "Q1".."Q4" token), 400ing garbage.
-      fiscalYearEnd: rest.fiscalYearEnd,
-    });
+    const result = await createBook(
+      {
+        name: typeof rest.name === "string" ? rest.name : "",
+        currency: typeof rest.currency === "string" ? rest.currency : undefined,
+        country: typeof rest.country === "string" ? rest.country : undefined,
+        // Passed through raw — the service coerces + validates it (number,
+        // numeric string, or a legacy "Q1".."Q4" token), 400ing garbage.
+        fiscalYearEnd: rest.fiscalYearEnd,
+      },
+      root,
+    );
     return { bookId: result.book.id, ...result };
   },
-  [ACCOUNTING_ACTIONS.updateBook]: async (rest) => {
-    const result = await updateBook({
-      bookId: String(rest.bookId ?? ""),
-      name: typeof rest.name === "string" ? rest.name : undefined,
-      country: typeof rest.country === "string" ? rest.country : undefined,
-      // Passed through raw — the service coerces + validates it.
-      fiscalYearEnd: rest.fiscalYearEnd,
-    });
+  [ACCOUNTING_ACTIONS.updateBook]: async (rest, root) => {
+    const result = await updateBook(
+      {
+        bookId: typeof rest.bookId === "string" ? rest.bookId : "",
+        name: typeof rest.name === "string" ? rest.name : undefined,
+        country: typeof rest.country === "string" ? rest.country : undefined,
+        // Passed through raw — the service coerces + validates it.
+        fiscalYearEnd: rest.fiscalYearEnd,
+      },
+      root,
+    );
     return { bookId: result.book.id, ...result };
   },
-  [ACCOUNTING_ACTIONS.deleteBook]: (rest) => deleteBook({ bookId: String(rest.bookId ?? ""), confirm: rest.confirm === true }),
-  [ACCOUNTING_ACTIONS.getAccounts]: (rest) => listAccounts({ bookId: rest.bookId as string | undefined }),
-  [ACCOUNTING_ACTIONS.upsertAccount]: (rest) =>
-    upsertAccount({
-      bookId: rest.bookId as string | undefined,
-      // Service validates the shape — route doesn't reach into it.
-      account: rest.account as never,
-    }),
-  [ACCOUNTING_ACTIONS.addEntries]: (rest) =>
-    addEntries({
-      bookId: rest.bookId as string | undefined,
-      // Service validates each entry's shape — route doesn't reach into it.
-      entries: (rest.entries ?? []) as never,
-    }),
-  [ACCOUNTING_ACTIONS.voidEntry]: (rest) =>
-    voidEntry({
-      bookId: rest.bookId as string | undefined,
-      entryId: String(rest.entryId ?? ""),
-      reason: rest.reason as string | undefined,
-      voidDate: rest.voidDate as string | undefined,
-    }),
-  [ACCOUNTING_ACTIONS.getJournalEntries]: (rest) =>
-    listEntries({
-      bookId: rest.bookId as string | undefined,
-      from: rest.from as string | undefined,
-      to: rest.to as string | undefined,
-      accountCode: rest.accountCode as string | undefined,
-    }),
-  [ACCOUNTING_ACTIONS.getOpeningBalances]: (rest) => getOpeningBalances({ bookId: rest.bookId as string | undefined }),
-  [ACCOUNTING_ACTIONS.setOpeningBalances]: (rest) =>
-    setOpeningBalances({
-      bookId: rest.bookId as string | undefined,
-      asOfDate: String(rest.asOfDate ?? ""),
-      lines: (rest.lines ?? []) as never,
-      memo: rest.memo as string | undefined,
-    }),
+  [ACCOUNTING_ACTIONS.deleteBook]: (rest, root) =>
+    deleteBook({ bookId: typeof rest.bookId === "string" ? rest.bookId : "", confirm: rest.confirm === true }, root),
+  [ACCOUNTING_ACTIONS.getAccounts]: (rest, root) => listAccounts({ bookId: optionalString(rest.bookId) }, root),
+  // `account` / `entries` / `lines` travel to the service as `unknown`:
+  // the parsers there own the narrowing, so a bad field keeps its own
+  // message ("debit must be a non-negative finite number") instead of
+  // collapsing into a generic shape error the LLM can't repair from.
+  [ACCOUNTING_ACTIONS.upsertAccount]: (rest, root) => upsertAccount({ bookId: optionalString(rest.bookId), account: rest.account }, root),
+  [ACCOUNTING_ACTIONS.addEntries]: (rest, root) => addEntries({ bookId: optionalString(rest.bookId), entries: rest.entries }, root),
+  [ACCOUNTING_ACTIONS.voidEntry]: (rest, root) =>
+    voidEntry(
+      {
+        bookId: optionalString(rest.bookId),
+        entryId: typeof rest.entryId === "string" ? rest.entryId : "",
+        reason: optionalString(rest.reason),
+        voidDate: optionalString(rest.voidDate),
+      },
+      root,
+    ),
+  [ACCOUNTING_ACTIONS.getJournalEntries]: (rest, root) =>
+    listEntries(
+      {
+        bookId: optionalString(rest.bookId),
+        from: optionalString(rest.from),
+        to: optionalString(rest.to),
+        accountCode: optionalString(rest.accountCode),
+      },
+      root,
+    ),
+  [ACCOUNTING_ACTIONS.getOpeningBalances]: (rest, root) => getOpeningBalances({ bookId: optionalString(rest.bookId) }, root),
+  [ACCOUNTING_ACTIONS.setOpeningBalances]: (rest, root) =>
+    setOpeningBalances(
+      {
+        bookId: optionalString(rest.bookId),
+        asOfDate: typeof rest.asOfDate === "string" ? rest.asOfDate : "",
+        // Omitted `lines` means the zero-line opening marker that unlocks
+        // the View's gate, so it stays an empty array rather than a 400.
+        lines: rest.lines ?? [],
+        memo: optionalString(rest.memo),
+      },
+      root,
+    ),
   [ACCOUNTING_ACTIONS.getReport]: handleGetReport,
-  [ACCOUNTING_ACTIONS.getTimeSeries]: (rest) =>
-    getTimeSeriesReport({
-      bookId: rest.bookId as string | undefined,
-      metric: rest.metric,
-      granularity: rest.granularity,
-      from: rest.from,
-      to: rest.to,
-      accountCode: rest.accountCode,
-    }),
-  [ACCOUNTING_ACTIONS.rebuildSnapshots]: (rest) => rebuildSnapshots({ bookId: rest.bookId as string | undefined }),
+  [ACCOUNTING_ACTIONS.getTimeSeries]: (rest, root) =>
+    getTimeSeriesReport(
+      {
+        bookId: optionalString(rest.bookId),
+        metric: rest.metric,
+        granularity: rest.granularity,
+        from: rest.from,
+        to: rest.to,
+        accountCode: rest.accountCode,
+      },
+      root,
+    ),
+  [ACCOUNTING_ACTIONS.rebuildSnapshots]: (rest, root) => rebuildSnapshots({ bookId: optionalString(rest.bookId) }, root),
 };
 
 // Actions whose tool-result envelope should carry a `data` field so
@@ -222,12 +277,14 @@ const MESSAGE_BUILDERS: Record<string, MessageBuilder> = {
     return `Mounted the accounting app in the canvas${idFragment}.${booksFragment}`;
   },
   [ACCOUNTING_ACTIONS.createBook]: (fields) => {
-    const book = fields.book as { id?: string; name?: string } | undefined;
-    const subject = book?.name ? `A new book named ${JSON.stringify(book.name)}` : "A new book";
+    const book = optionalRecord(fields.book);
+    const name = optionalString(book?.name);
+    const bookId = optionalString(book?.id);
+    const subject = name ? `A new book named ${JSON.stringify(name)}` : "A new book";
     // The LLM needs book.id to call any follow-up action on this
     // book (getAccounts, addEntries, etc.), so include it in the
     // status message instead of forcing a round-trip via getBooks.
-    const idFragment = book?.id ? ` (id: ${book.id})` : "";
+    const idFragment = bookId ? ` (id: ${bookId})` : "";
     // The View's opening-gate hides every tab except `opening` and
     // `settings` until an opening entry is on file (even a zero-line
     // one). If the agent doesn't tell the user to set opening
@@ -238,72 +295,79 @@ const MESSAGE_BUILDERS: Record<string, MessageBuilder> = {
     return `${subject} has been created${idFragment}. Next required step: set opening balances via setOpeningBalances — the journal-entry, ledger, and report tabs are locked until an opening (even an empty one) is saved.`;
   },
   [ACCOUNTING_ACTIONS.upsertAccount]: (fields) => {
-    const account = fields.account as { code?: string; name?: string } | undefined;
-    if (account?.code && account?.name) {
-      return `Upserted account ${account.code} ${JSON.stringify(account.name)}.`;
+    const account = optionalRecord(fields.account);
+    const code = optionalString(account?.code);
+    const name = optionalString(account?.name);
+    if (code && name) {
+      return `Upserted account ${code} ${JSON.stringify(name)}.`;
     }
     return "Updated the chart of accounts.";
   },
   [ACCOUNTING_ACTIONS.addEntries]: (fields) => {
-    const entries = Array.isArray(fields.entries) ? (fields.entries as { id?: string; date?: string }[]) : [];
-    if (entries.length === 0) return "Posted 0 journal entries.";
-    if (entries.length === 1) {
-      const [entry] = entries;
-      const idFragment = entry?.id ? ` (id: ${entry.id})` : "";
-      return `Posted a journal entry on ${entry?.date ?? "the requested date"}${idFragment}.`;
+    const entries = (isUnknownArray(fields.entries) ? fields.entries : []).map(describeEntry);
+    const [firstEntry, ...furtherEntries] = entries;
+    if (!firstEntry) return "Posted 0 journal entries.";
+    if (furtherEntries.length === 0) {
+      const idFragment = firstEntry.id ? ` (id: ${firstEntry.id})` : "";
+      return `Posted a journal entry on ${firstEntry.date ?? "the requested date"}${idFragment}.`;
     }
     // Surface every id so the LLM can later voidEntry any one of
     // them without a follow-up getJournalEntries round-trip.
-    const summary = entries.map((entry) => `${entry?.date ?? "?"} (id: ${entry?.id ?? "?"})`).join(", ");
+    const summary = entries.map((entry) => `${entry.date ?? "?"} (id: ${entry.id ?? "?"})`).join(", ");
     return `Posted ${entries.length} journal entries: ${summary}.`;
   },
   [ACCOUNTING_ACTIONS.voidEntry]: (fields) => {
-    const reverse = fields.reverseEntry as { date?: string } | undefined;
-    return `Voided the entry; a reversing pair was posted on ${reverse?.date ?? "today"}.`;
+    const reverseDate = optionalString(optionalRecord(fields.reverseEntry)?.date);
+    return `Voided the entry; a reversing pair was posted on ${reverseDate ?? "today"}.`;
   },
   [ACCOUNTING_ACTIONS.setOpeningBalances]: (fields) => {
-    const opening = fields.openingEntry as { date?: string; lines?: unknown } | undefined;
+    const opening = optionalRecord(fields.openingEntry);
     const verb = fields.replacedExisting === true ? "replaced" : "set";
-    const date = opening?.date ?? "the requested date";
+    const date = optionalString(opening?.date) ?? "the requested date";
     // Surface the actual lines so the LLM can answer follow-up
     // questions like "what's my opening cash?" without a separate
     // getOpeningBalances round-trip. An empty-marker opening
     // (zero lines, used to unlock the gate) gets no fragment.
-    const lines = Array.isArray(opening?.lines) ? (opening.lines as unknown[]) : [];
+    const openingLines = opening?.lines;
+    const lines = isUnknownArray(openingLines) ? openingLines : [];
     const linesFragment = lines.length > 0 ? ` Lines: ${JSON.stringify(lines)}.` : "";
     return `Opening balances were ${verb} as of ${date}.${linesFragment}`;
   },
   [ACCOUNTING_ACTIONS.deleteBook]: (fields) => {
-    const bookId = fields.deletedBookId as string | undefined;
-    const name = fields.deletedBookName as string | undefined;
+    const bookId = optionalString(fields.deletedBookId);
+    const name = optionalString(fields.deletedBookName);
     const subject = name ? `the book ${JSON.stringify(name)}` : "the book";
     const idFragment = bookId ? ` (id: ${bookId})` : "";
     return `Deleted ${subject}${idFragment}.`;
   },
   [ACCOUNTING_ACTIONS.updateBook]: (fields) => {
-    const book = fields.book as { id?: string; name?: string; country?: string; currency?: string } | undefined;
-    const name = book?.name ? JSON.stringify(book.name) : "the book";
-    const countryFragment = book?.country ? ` (country: ${book.country})` : "";
+    const book = optionalRecord(fields.book);
+    const bookName = optionalString(book?.name);
+    const country = optionalString(book?.country);
+    const name = bookName ? JSON.stringify(bookName) : "the book";
+    const countryFragment = country ? ` (country: ${country})` : "";
     return `Updated ${name}${countryFragment}.`;
   },
 };
 
+/** Read a record entry under a user/LLM-controlled key. The
+ *  `Object.hasOwn` gate is load-bearing: a bare `record[key]` resolves
+ *  inherited prototype members, so a crafted action ("constructor",
+ *  "toString") would dispatch to an unexpected target instead of
+ *  reading as absent. */
+function ownEntry<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 function previewMessage(action: string, fields: Record<string, unknown>): string {
-  // `Object.hasOwn` guard so a user-controlled `action` (e.g.
-  // "constructor" / "toString") can't dispatch to an inherited
-  // prototype method — own-property check before the dynamic call.
-  const head = Object.hasOwn(MESSAGE_BUILDERS, action) ? MESSAGE_BUILDERS[action](fields) : undefined;
+  const head = ownEntry(MESSAGE_BUILDERS, action)?.(fields);
   return head ? `${head} ${VIEW_VISIBLE_TRAILER}` : VIEW_VISIBLE_TRAILER;
 }
 
-async function dispatch(body: AccountingActionBody): Promise<unknown> {
+async function dispatch(body: AccountingActionBody, root: string | undefined): Promise<unknown> {
   const { action, ...rest } = body;
-  // Own-property check (not just truthiness) before the dynamic call:
-  // `ACTION_HANDLERS[action]` would otherwise resolve inherited
-  // prototype methods (`toString`, `constructor`, …) for a crafted
-  // `action`, dispatching to an unexpected target.
-  if (!Object.hasOwn(ACTION_HANDLERS, action)) throw new AccountingError(400, `unknown action ${JSON.stringify(action)}`);
-  const handler = ACTION_HANDLERS[action];
+  const handler = ownEntry(ACTION_HANDLERS, action);
+  if (!handler) throw new AccountingError(400, `unknown action ${JSON.stringify(action)}`);
   // Stamp the dispatch verb onto the response so the MCP bridge's
   // spread `{ toolName, uuid, ...result }` surfaces it as
   // `ToolResult.action`. The sidebar reads this to label cards as
@@ -311,8 +375,12 @@ async function dispatch(body: AccountingActionBody): Promise<unknown> {
   // because the result envelope is persisted to the chat log.
   // Direct browser callers (the AccountingApp view) ignore the field.
   // Service responses that already set `action` win via the spread.
-  const result = await handler(rest);
-  const handlerFields = result && typeof result === "object" ? (result as Record<string, unknown>) : { value: result };
+  const result = await handler(rest, root);
+  // `isRecord` rejects arrays where the previous `typeof === "object"`
+  // check accepted them — an array result would have spread into
+  // `{0: …, 1: …}`. Every service function returns a plain object, so
+  // nothing changes today; an array would now arrive as `{ value: [...] }`.
+  const handlerFields = isRecord(result) ? result : { value: result };
   // `data` is the host's preview-eligibility signal (see
   // SessionSidebar.vue's v-if gate). Mirror the handler payload
   // into it for the actions that should render a card; leave it
@@ -339,11 +407,33 @@ async function dispatch(body: AccountingActionBody): Promise<unknown> {
   return { action, ...handlerFields, ...messageField, ...dataField };
 }
 
+/** The request shape the dispatch route hands a host resolver — the
+ *  same one the route itself is typed with, so a host can read headers,
+ *  query and the parsed body without casting. */
+export type AccountingDispatchRequest = Request<object, unknown, AccountingActionBody>;
+
+export interface AccountingRouterOptions {
+  /** Resolve the workspace root ONE request operates on, for a host
+   *  that serves more than one (MulmoTerminal: one root per project
+   *  directory). Return `undefined` to use the host's configured root.
+   *
+   *  The resolver is entirely host-owned and the package never reads a
+   *  root or a project id off the request body itself. That is what
+   *  keeps the model out of it: `manageAccounting`'s tool schema has no
+   *  project parameter, so an LLM cannot name a project even by
+   *  guessing — the host derives the scope from the session, exactly as
+   *  `manageCollection` does. A host that DOES accept a project id from
+   *  a browser must resolve it against its own list of projects and
+   *  never accept a path (see `AccountingServerDeps.channelScopeForRoot`). */
+  resolveWorkspaceRoot?: (req: AccountingDispatchRequest) => string | undefined;
+}
+
 /** Build the accounting Express router. The host injects its workspace
  *  root + logger via `configureAccountingServer(...)` and pub/sub via
  *  `initAccountingEventPublisher(...)`, then mounts the returned router
- *  with `app.use(...)`. */
-export function createAccountingRouter(): Router {
+ *  with `app.use(...)`. Pass `resolveWorkspaceRoot` to serve more than
+ *  one root; omit it and every request uses the configured one. */
+export function createAccountingRouter(options: AccountingRouterOptions = {}): Router {
   const router = Router();
   router.post(
     ACCOUNTING_API.dispatch.path,
@@ -363,7 +453,13 @@ export function createAccountingRouter(): Router {
         const { action } = body;
         log.info("accounting", "POST dispatch: start", { action });
         try {
-          const result = await dispatch(body);
+          // Inside the try: a host resolver rejects an unknown project id
+          // by throwing, and that is a 4xx about the request, not a
+          // server fault — resolving it out here would skip the
+          // AccountingError mapping below and answer a bad project with
+          // a generic 500.
+          const root = options.resolveWorkspaceRoot?.(req);
+          const result = await dispatch(body, root);
           log.info("accounting", "POST dispatch: ok", { action });
           res.json(result);
         } catch (err) {

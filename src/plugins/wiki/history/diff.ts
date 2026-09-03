@@ -3,7 +3,7 @@ import { diffLines } from "diff";
 // Keys that `writeWikiPage` auto-stamps on every save. Diffing
 // these would surface a change on every snapshot even when the
 // user touched nothing meaningful (Q5 in the PR 3 plan).
-const AUTO_STAMP_KEYS = ["updated", "editor"] as const;
+const AUTO_STAMP_KEYS: readonly string[] = ["updated", "editor"];
 
 export const DIFF_LINE_KIND = {
   context: "context",
@@ -62,7 +62,7 @@ export function renderUnifiedDiff(left: string, right: string, contextLines = 3)
 
   return ranges.map((range, idx) => {
     const hunkLines = lines.slice(range.start, range.end + 1);
-    const prevEnd = idx === 0 ? -1 : ranges[idx - 1].end;
+    const prevEnd = ranges[idx - 1]?.end ?? -1;
     const hiddenBefore = range.start - prevEnd - 1;
     const hiddenAfter = idx === ranges.length - 1 ? lines.length - 1 - range.end : 0;
     return { lines: hunkLines, hiddenBefore, hiddenAfter };
@@ -107,7 +107,7 @@ function splitLines(text: string): string[] {
 export function stripAutoStampKeys(meta: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(meta)) {
-    if ((AUTO_STAMP_KEYS as readonly string[]).includes(key)) continue;
+    if (AUTO_STAMP_KEYS.includes(key)) continue;
     out[key] = value;
   }
   return out;
@@ -141,5 +141,6 @@ function formatYamlValue(value: unknown): string {
     if (/^[A-Za-z0-9_\-./]+$/.test(value)) return value;
     return JSON.stringify(value);
   }
+  // eslint-disable-next-line @typescript-eslint/no-base-to-string -- reached only for values JSON.stringify cannot represent; a diff line showing "[object Object]" is more informative than an empty one.
   return String(value);
 }

@@ -1,5 +1,5 @@
 // Compiled per-collection zod RECORD validators (plan step ⓪ Phase B of
-// plans/collection-ontology.md): `compileRecordZ(schema, tier)` turns a
+// plans/done/collection-ontology.md): `compileRecordZ(schema, tier)` turns a
 // CollectionSchema's `fields` into a zod object validator for the stored
 // record JSON, so every consumer of record validation — the putItems write
 // gate, the post-hoc file scan, and (future) `mutate` action `params` forms —
@@ -26,8 +26,11 @@
 // deliberately NOT exported through the browser barrel; the server surface
 // re-exports it via `../server/validate`.
 
+import { isRecord } from "@mulmoclaude/common";
 import { z } from "zod";
+import { coerceNumeric } from "./backlinks";
 import { parseIsoDate, parseIsoDateTime } from "./calendarGrid";
+import { isCanonicalServerTime } from "./serverTime";
 import { COMPUTED_TYPES } from "./schema";
 import type { CollectionFieldSpec, CollectionItem, CollectionSchema, CollectionSubFieldSpec } from "./schema";
 
@@ -54,15 +57,8 @@ function enforcedProblem(key: string, spec: AnyFieldSpec, value: unknown): strin
   return null;
 }
 
-/** Numeric coercion for the strict `number`/`money` check: a plain number,
- *  or a non-blank numeric string (renderers coerce those via `Number(...)`,
- *  so they display fine). Anything else — arrays (`[]` stringifies to `""`
- *  = 0, `[42]` to `"42"`), booleans, objects — is NaN and gets flagged. */
-function coerceNumeric(value: unknown): number {
-  if (typeof value === "number") return value;
-  if (typeof value === "string" && value.trim() !== "") return Number(value);
-  return NaN;
-}
+// Numeric coercion for the strict `number`/`money` check — moved to
+// `./backlinks` so rollup sums share the same definition of "numeric".
 
 /** Report-only per-type checks on a PRESENT value. Date / datetime reuse the
  *  calendar's STRICT civil parsers (`parseIsoDate` / `parseIsoDateTime`), so
@@ -71,6 +67,10 @@ function coerceNumeric(value: unknown): number {
  *  outside the canonical `YYYY-MM-DDTHH:MM[:SS]` shape (e.g. a `Z` suffix,
  *  which the day view can't place). `string`-backed types accept anything
  *  stringifiable; `ref` existence is out of scope. */
+/** Named in the lint's own message, so the shape is shown rather than
+ *  described. */
+const CANONICAL_SERVER_TIME_EXAMPLE = "2026-08-15T01:45:54.605987654Z";
+
 function strictTypeProblem(key: string, spec: AnyFieldSpec, value: unknown): string | null {
   switch (spec.type) {
     case "number":
@@ -81,9 +81,17 @@ function strictTypeProblem(key: string, spec: AnyFieldSpec, value: unknown): str
     case "date":
       return parseIsoDate(value) !== null ? null : `'${key}' = '${String(value)}' is not a real YYYY-MM-DD date`;
     case "datetime":
-      return parseIsoDateTime(value) !== null
+      // Two shapes, and the second one is not a loosening of the first. A
+      // SHARED collection can pin a field to the server's clock, and what is
+      // stored there is a Firestore timestamp the rules require; by the time it
+      // reaches here it is the canonical instant string (`../core/serverTime`).
+      // Only that exact form is accepted — RFC3339 in general is not, because
+      // two values with different offsets do not sort in time order, and the
+      // order is the whole reason the field exists.
+      return parseIsoDateTime(value) !== null || isCanonicalServerTime(value)
         ? null
-        : `'${key}' = '${String(value)}' is not a YYYY-MM-DDTHH:MM datetime (seconds optional, no timezone suffix — the shape the calendar parses)`;
+        : `'${key}' = '${String(value)}' is not a YYYY-MM-DDTHH:MM datetime (seconds optional, no timezone suffix — the shape the calendar parses), ` +
+            `nor a server-stamped instant (${CANONICAL_SERVER_TIME_EXAMPLE})`;
     default:
       return null;
   }
@@ -97,9 +105,9 @@ function strictTableProblem(key: string, spec: Extract<CollectionFieldSpec, { ty
   if (!Array.isArray(value)) return `'${key}' = '${String(value)}' is not an array of rows (a 'table' field stores an array of row objects)`;
   for (let index = 0; index < value.length; index++) {
     const row: unknown = value[index];
-    if (!row || typeof row !== "object" || Array.isArray(row)) return `'${key}' row ${index + 1} is not an object`;
+    if (!isRecord(row)) return `'${key}' row ${index + 1} is not an object`;
     for (const [subKey, subSpec] of Object.entries(spec.of)) {
-      const subValue = (row as Record<string, unknown>)[subKey];
+      const subValue = row[subKey];
       // Typed checks apply to PRESENT sub-values only — an empty optional
       // cell is fine, mirroring the top-level gate in `recordFieldProblem`.
       const problem = enforcedProblem(subKey, subSpec, subValue) ?? (isEmptyValue(subValue) ? null : strictTypeProblem(subKey, subSpec, subValue));
@@ -113,7 +121,7 @@ function strictTableProblem(key: string, spec: Extract<CollectionFieldSpec, { ty
  *  Enforced checks always run (and their messages never vary by tier — the
  *  scan and the write gate must agree on them); strict adds the per-type
  *  layer on present values only. */
-export function recordFieldProblem(key: string, spec: CollectionFieldSpec, value: unknown, tier: RecordCheckTier): string | null {
+export function recordFieldProblem(key: string, spec: AnyFieldSpec, value: unknown, tier: RecordCheckTier): string | null {
   const enforced = enforcedProblem(key, spec, value);
   if (enforced || tier === "enforced") return enforced;
   if (isEmptyValue(value)) return null;

@@ -1,4 +1,10 @@
 import { Router, Request, Response } from "express";
+import { getSessionQuery } from "../../utils/request.js";
+import { latestToolResult } from "../../events/session-store/index.js";
+import { TOOL_NAMES } from "../../../src/config/toolNames.js";
+import { META as PRESENT_FORM_META } from "../../../src/plugins/presentForm/meta.js";
+import { META as PRESENT_COLLECTION_META } from "../../../src/plugins/presentCollection/meta.js";
+import type { ToolContext } from "gui-chat-protocol";
 import { executeMindMap } from "@gui-chat-plugin/mindmap";
 import { executeSpreadsheet, type SpreadsheetArgs } from "../../../src/plugins/spreadsheet/definition.js";
 import { executeQuiz } from "@mulmochat-plugin/quiz";
@@ -14,7 +20,8 @@ import { errorMessage } from "../../utils/errors.js";
 import { badRequest, serverError } from "../../utils/httpError.js";
 import { saveImage } from "../../utils/files/image-store.js";
 import { fillMarkdownImagePlaceholders } from "../../utils/files/markdown-image-fill.js";
-import { saveMarkdown, overwriteMarkdown, isMarkdownPath } from "../../utils/files/markdown-store.js";
+import { saveMarkdown } from "../../utils/files/markdown-store.js";
+import { documentExists, overwriteDocument, resolveDocumentPath } from "../../utils/files/document-store.js";
 import { saveSpreadsheet, overwriteSpreadsheet, isSpreadsheetPath } from "../../utils/files/spreadsheet-store.js";
 import { API_ROUTES } from "../../../src/config/apiRoutes.js";
 import { bindRoute } from "../../utils/router.js";
@@ -69,45 +76,94 @@ function wrapPluginExecute<TBody = any, TResult = unknown>(
 // presentDocument — fills image placeholders via Gemini if API key is available
 interface PresentDocumentBody {
   title: string;
-  markdown: string;
-  filenamePrefix: string;
+  markdown?: string | undefined;
+  filenamePrefix?: string | undefined;
+  path?: string | undefined;
 }
 
 interface PresentDocumentSuccess {
   message: string;
   instructions: string;
   title: string;
-  data: { markdown: string; filenamePrefix: string };
+  data: { markdown: string; docPath: string; filenamePrefix?: string | undefined };
 }
 
 interface PresentDocumentError {
   error: string;
 }
 
+const PRESENT_DOCUMENT_ACK = "Acknowledge that the document has been presented to the user.";
+
+const isNonEmpty = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
+
+/** `path` form — present an existing `.md` in place: a document this app
+ *  wrote, a file in the workspace, or an absolute path elsewhere on disk.
+ *  Nothing is written: `data.markdown` / `data.docPath` carry the caller's path
+ *  verbatim, so the View loads THAT file and its Apply / task-checkbox saves
+ *  (PUT /api/markdown/update) overwrite it rather than a fresh copy. */
+async function presentExistingDocument(res: Response<PresentDocumentSuccess | PresentDocumentError>, path: string, title: string): Promise<void> {
+  if (resolveDocumentPath(path) === null) {
+    log.warn("plugins", "presentDocument: invalid path", { pathPreview: previewSnippet(path) });
+    badRequest(res, "path must be a .md file path, without `.` / `..` segments");
+    return;
+  }
+  if (!(await documentExists(path))) {
+    log.warn("plugins", "presentDocument: path not found", { pathPreview: previewSnippet(path) });
+    badRequest(res, `No document exists at ${path}`);
+    return;
+  }
+  log.info("plugins", "presentDocument: presented existing", { pathPreview: previewSnippet(path) });
+  res.json({ message: `Presented existing document at ${path}`, instructions: PRESENT_DOCUMENT_ACK, title, data: { markdown: path, docPath: path } });
+}
+
+/** `markdown` form — fill image placeholders, then save under a fresh
+ *  `artifacts/documents/<YYYY>/<MM>/…` path. */
+async function saveAndPresentDocument(res: Response<PresentDocumentSuccess | PresentDocumentError>, body: PresentDocumentBody): Promise<void> {
+  const { title, markdown, filenamePrefix } = body;
+  if (!isNonEmpty(markdown)) {
+    log.warn("plugins", "presentDocument: missing markdown and path");
+    badRequest(res, "provide either `markdown` or `path`");
+    return;
+  }
+  // A missing prefix is no longer a 400: `path` made `filenamePrefix`
+  // conditional, and JSON Schema can't say "required only with `markdown`", so
+  // a caller reading `required` can legitimately omit it. `saveMarkdown`
+  // slugifies to "document" on empty — the same default the shared plugin core
+  // applies (`filenamePrefix ?? "document"`), so both hosts behave alike.
+  const filledMarkdown = await fillMarkdownImagePlaceholders(markdown);
+  const markdownPath = await saveMarkdown(filledMarkdown, filenamePrefix ?? "");
+  log.info("plugins", "presentDocument: ok", { markdownPath, bytes: filledMarkdown.length });
+  res.json({
+    message: `Saved markdown to ${markdownPath}`,
+    instructions: PRESENT_DOCUMENT_ACK,
+    title,
+    data: { markdown: markdownPath, docPath: markdownPath, filenamePrefix },
+  });
+}
+
 bindRoute(
   router,
   API_ROUTES.markdown.create,
   async (req: Request<object, unknown, PresentDocumentBody>, res: Response<PresentDocumentSuccess | PresentDocumentError>) => {
-    const { title, markdown, filenamePrefix } = req.body;
+    const { title, markdown, filenamePrefix, path: documentPath } = req.body;
     log.info("plugins", "presentDocument: start", {
       titlePreview: typeof title === "string" ? previewSnippet(title) : undefined,
       prefixPreview: typeof filenamePrefix === "string" ? previewSnippet(filenamePrefix) : undefined,
       markdownBytes: typeof markdown === "string" ? markdown.length : undefined,
+      pathPreview: typeof documentPath === "string" ? previewSnippet(documentPath) : undefined,
     });
-    if (typeof filenamePrefix !== "string" || filenamePrefix.trim().length === 0) {
-      log.warn("plugins", "presentDocument: missing filenamePrefix");
-      badRequest(res, "filenamePrefix is required");
+    // `markdown` and `path` are mutually exclusive — same contract as
+    // presentHtml's `html` / `path`. Reject both-set rather than letting
+    // one silently win.
+    if (isNonEmpty(documentPath) && isNonEmpty(markdown)) {
+      badRequest(res, "provide either `markdown` or `path`, not both");
       return;
     }
-    const filledMarkdown = await fillMarkdownImagePlaceholders(markdown);
-    const markdownPath = await saveMarkdown(filledMarkdown, filenamePrefix);
-    log.info("plugins", "presentDocument: ok", { markdownPath, bytes: filledMarkdown.length });
-    res.json({
-      message: `Saved markdown to ${markdownPath}`,
-      instructions: "Acknowledge that the document has been presented to the user.",
-      title,
-      data: { markdown: markdownPath, filenamePrefix },
-    });
+    if (isNonEmpty(documentPath)) {
+      await presentExistingDocument(res, documentPath, title);
+      return;
+    }
+    await saveAndPresentDocument(res, req.body);
   },
 );
 
@@ -143,15 +199,25 @@ bindRoute(
       badRequest(res, "markdown is required");
       return;
     }
-    if (!relativePath || !isMarkdownPath(relativePath)) {
+    if (!relativePath || resolveDocumentPath(relativePath) === null) {
       log.warn("plugins", "updateMarkdown: invalid relativePath", {
         pathPreview: typeof relativePath === "string" ? previewSnippet(relativePath) : undefined,
       });
       badRequest(res, "invalid markdown relativePath");
       return;
     }
+    // Overwrite only — a path that no longer exists means the View is stale or
+    // the path was wrong, which is a client error, not a server fault. Checked
+    // here so it surfaces as 400 (matching presentHtml's update route) instead
+    // of falling into the catch below as a 500. `overwriteDocument` re-checks:
+    // between this line and the write, the file can still vanish.
+    if (!(await documentExists(relativePath))) {
+      log.warn("plugins", "updateMarkdown: no document at path", { pathPreview: previewSnippet(relativePath) });
+      badRequest(res, `no document exists at ${relativePath}`);
+      return;
+    }
     try {
-      await overwriteMarkdown(relativePath, markdown);
+      await overwriteDocument(relativePath, markdown);
       log.info("plugins", "updateMarkdown: ok", { pathPreview: previewSnippet(relativePath), bytes: markdown.length });
       void publishFileChange(relativePath);
       res.json({ path: relativePath });
@@ -162,12 +228,26 @@ bindRoute(
   },
 );
 
-// `null as never` in the calls below: each plugin's `execute*`
-// function expects a client-side context object as its first
-// argument. The server-side bridge has no such context — these
-// functions only touch their second arg (the request body) on this
-// path — so we satisfy the type signature with a never cast rather
-// than fabricating a fake context.
+// Every `ToolContext` field is optional, so `{}` is a valid context carrying no
+// client-side state — what the server has, and what `runtime-plugin.ts` already
+// passes. `null` is not: `executeMindMap` reads `context.currentResult` unguarded
+// and throws on it. Frozen because one instance serves every request.
+const SERVER_TOOL_CONTEXT: ToolContext = Object.freeze({});
+
+/** The context for a tool whose next call edits what its previous one produced.
+ *
+ *  A plugin's `execute()` never runs in the client here — every call arrives on
+ *  this router — so a context without `currentResult` left `add_node` with no
+ *  map to add to (#2754). The session id rides on the query string already: the
+ *  MCP bridge appends `?session=<id>` to every request.
+ *
+ *  Falls back to the empty context, which is what this route passed before and
+ *  is still valid: no session, no previous result, or a first call all mean the
+ *  plugin is creating rather than editing. */
+export function sessionToolContext(req: Request<object, unknown, unknown>, toolName: string): ToolContext {
+  const currentResult = latestToolResult(getSessionQuery(req), toolName);
+  return currentResult ? { currentResult } : SERVER_TOOL_CONTEXT;
+}
 
 // presentSpreadsheet — validate, then save sheets to disk
 bindRoute(
@@ -234,20 +314,20 @@ bindRoute(
 // createMindMap — uses package execute for node layout computation
 router.post(
   API_ROUTES.plugins.mindmap,
-  wrapPluginExecute((req) => executeMindMap(null as never, req.body)),
+  wrapPluginExecute<Parameters<typeof executeMindMap>[1]>((req) => executeMindMap(sessionToolContext(req, TOOL_NAMES.createMindMap), req.body)),
 );
 
 // putQuestions — quiz
 router.post(
   API_ROUTES.plugins.quiz,
-  wrapPluginExecute((req) => executeQuiz(null as never, req.body)),
+  wrapPluginExecute<Parameters<typeof executeQuiz>[1]>((req) => executeQuiz(sessionToolContext(req, TOOL_NAMES.putQuestions), req.body)),
 );
 
 // presentForm — form
 bindRoute(
   router,
   API_ROUTES.form.dispatch,
-  wrapPluginExecute((req) => executeForm(null as never, req.body)),
+  wrapPluginExecute<Parameters<typeof executeForm>[1]>((req) => executeForm(sessionToolContext(req, PRESENT_FORM_META.toolName), req.body)),
 );
 
 // presentCollection — render a collection (or one item) as an inline,
@@ -265,7 +345,7 @@ bindRoute(
 // filename, id, or enum value) can't be read as instructions once appended to
 // the LLM-facing result.
 async function dispatchPresentCollection(req: Request<object, unknown, PresentCollectionArgs>) {
-  const result = await executePresentCollection(null as never, req.body);
+  const result = await executePresentCollection(sessionToolContext(req, PRESENT_COLLECTION_META.toolName), req.body);
   const slug = result.data?.collectionSlug;
   if (!slug) return result; // error result (no slug) — nothing to validate
   if (isAblated("validation")) return result; // evaluation-only: issue reporting ablated
@@ -308,7 +388,7 @@ bindRoute(
 // present3d — 3D visualization
 router.post(
   API_ROUTES.plugins.present3d,
-  wrapPluginExecute((req) => executePresent3D(null as never, req.body)),
+  wrapPluginExecute<Parameters<typeof executePresent3D>[1]>((req) => executePresent3D(sessionToolContext(req, TOOL_NAMES.present3D), req.body)),
 );
 
 // mapControl — Google Map (showLocation / Places / Directions etc.)
@@ -318,7 +398,7 @@ router.post(
 // receives the API key as a prop sourced from `AppSettings`.
 router.post(
   API_ROUTES.plugins.googleMap,
-  wrapPluginExecute((req) => executeMapControl(null as never, req.body)),
+  wrapPluginExecute<Parameters<typeof executeMapControl>[1]>((req) => executeMapControl(sessionToolContext(req, TOOL_NAMES.mapControl), req.body)),
 );
 
 // META aggregator diagnostics — boot-time host/plugin or plugin/plugin

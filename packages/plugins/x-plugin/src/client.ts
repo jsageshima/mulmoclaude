@@ -1,4 +1,5 @@
-import { errorMessage, fetchWithTimeout, ONE_SECOND_MS, safeResponseText, toUtcIsoDate } from "./internal";
+import { errorMessage, isRecord, isUnknownArray, toUtcIsoDate } from "@mulmoclaude/common";
+import { fetchWithTimeout, ONE_SECOND_MS, safeResponseText } from "./internal";
 
 const X_API_BASE = "https://api.twitter.com/2";
 
@@ -21,25 +22,27 @@ export interface XUser {
 export interface XTweet {
   id: string;
   text: string;
-  author_id?: string;
-  created_at?: string;
+  author_id?: string | undefined;
+  created_at?: string | undefined;
   // Long-form Post (>280 chars): full body lives here, not in `text`.
-  note_tweet?: { text: string };
+  note_tweet?: { text: string } | undefined;
   // X Article (rich long-form, up to 100k chars): `text` only holds the t.co
   // link, so the body must be read from `article.plain_text`.
-  article?: { title?: string; plain_text?: string };
-  public_metrics?: {
-    like_count: number;
-    retweet_count: number;
-    reply_count: number;
-  };
+  article?: { title?: string | undefined; plain_text?: string | undefined } | undefined;
+  public_metrics?:
+    | {
+        like_count: number;
+        retweet_count: number;
+        reply_count: number;
+      }
+    | undefined;
 }
 
 export interface XApiResponse {
-  data?: XTweet | XTweet[];
-  includes?: { users?: XUser[] };
-  errors?: { detail: string }[];
-  meta?: { result_count: number };
+  data?: XTweet | XTweet[] | undefined;
+  includes?: { users?: XUser[] } | undefined;
+  errors?: { detail: string }[] | undefined;
+  meta?: { result_count: number } | undefined;
 }
 
 /** Resolve the X API bearer token from the environment. The host gates the
@@ -47,6 +50,94 @@ export interface XApiResponse {
  *  re-checks so direct/test callers get a clear error. */
 export function xBearerToken(): string | undefined {
   return process.env.X_BEARER_TOKEN;
+}
+
+const readString = (source: Record<string, unknown>, key: string): string | undefined => {
+  const value = source[key];
+  return typeof value === "string" ? value : undefined;
+};
+
+const readNumber = (source: Record<string, unknown>, key: string): number | undefined => {
+  const value = source[key];
+  return typeof value === "number" ? value : undefined;
+};
+
+function toXUser(value: unknown): XUser | null {
+  if (!isRecord(value)) return null;
+  const userId = readString(value, "id");
+  const name = readString(value, "name");
+  const username = readString(value, "username");
+  if (userId === undefined || name === undefined || username === undefined) return null;
+  return { id: userId, name, username };
+}
+
+function toNoteTweet(value: unknown): XTweet["note_tweet"] {
+  if (!isRecord(value)) return undefined;
+  const text = readString(value, "text");
+  return text === undefined ? undefined : { text };
+}
+
+function toArticle(value: unknown): XTweet["article"] {
+  if (!isRecord(value)) return undefined;
+  return { title: readString(value, "title"), plain_text: readString(value, "plain_text") };
+}
+
+function toPublicMetrics(value: unknown): XTweet["public_metrics"] {
+  if (!isRecord(value)) return undefined;
+  const like_count = readNumber(value, "like_count");
+  const retweet_count = readNumber(value, "retweet_count");
+  const reply_count = readNumber(value, "reply_count");
+  if (like_count === undefined || retweet_count === undefined || reply_count === undefined) return undefined;
+  return { like_count, retweet_count, reply_count };
+}
+
+function toXTweet(value: unknown): XTweet | null {
+  if (!isRecord(value)) return null;
+  const tweetId = readString(value, "id");
+  const text = readString(value, "text");
+  if (tweetId === undefined || text === undefined) return null;
+  return {
+    id: tweetId,
+    text,
+    author_id: readString(value, "author_id"),
+    created_at: readString(value, "created_at"),
+    note_tweet: toNoteTweet(value.note_tweet),
+    article: toArticle(value.article),
+    public_metrics: toPublicMetrics(value.public_metrics),
+  };
+}
+
+function toXErrors(value: unknown): { detail: string }[] | undefined {
+  if (!isUnknownArray(value)) return undefined;
+  return value.flatMap((item) => {
+    const detail = isRecord(item) ? readString(item, "detail") : undefined;
+    return detail === undefined ? [] : [{ detail }];
+  });
+}
+
+function toXIncludes(value: unknown): XApiResponse["includes"] {
+  if (!isRecord(value) || !isUnknownArray(value.users)) return undefined;
+  return { users: value.users.flatMap((user) => toXUser(user) ?? []) };
+}
+
+function toXMeta(value: unknown): XApiResponse["meta"] {
+  if (!isRecord(value)) return undefined;
+  const result_count = readNumber(value, "result_count");
+  return result_count === undefined ? undefined : { result_count };
+}
+
+/** Rebuild the response from the fields we can prove. Every member of
+ *  `XApiResponse` is optional, so an unrecognised body degrades to `{}`
+ *  and the tools report "not found" / "no results" instead of formatting
+ *  a half-shaped tweet. */
+export function parseXApiResponse(json: unknown): XApiResponse {
+  if (!isRecord(json)) return {};
+  return {
+    data: isUnknownArray(json.data) ? json.data.flatMap((item) => toXTweet(item) ?? []) : (toXTweet(json.data) ?? undefined),
+    includes: toXIncludes(json.includes),
+    errors: toXErrors(json.errors),
+    meta: toXMeta(json.meta),
+  };
 }
 
 export async function fetchX(path: string): Promise<XApiResponse> {
@@ -70,7 +161,7 @@ export async function fetchX(path: string): Promise<XApiResponse> {
     throw new Error(`X API error ${response.status}: ${body}`);
   }
 
-  return response.json() as Promise<XApiResponse>;
+  return parseXApiResponse(await response.json());
 }
 
 // `text` caps at 280 chars; long-form Posts and Articles carry their real body
@@ -101,7 +192,9 @@ export function formatTweet(tweet: XTweet, author?: XUser, url?: string): string
 /** Extract a numeric tweet id from a full x.com/twitter.com status URL or a
  *  bare id. Returns null when neither form matches. */
 export function extractTweetId(url: string): string | null {
-  const match = url.match(/status\/(\d+)/);
-  if (match) return match[1];
+  // The capture group is mandatory, so it is present whenever the URL
+  // matched; a URL that didn't match falls through to the bare-id check.
+  const [, idFromUrl] = url.match(/status\/(\d+)/) ?? [];
+  if (idFromUrl !== undefined) return idFromUrl;
   return /^\d+$/.test(url) ? url : null;
 }

@@ -7,24 +7,14 @@ import { isEnoent } from "./safe.js";
 import { log } from "../../system/logger/index.js";
 import { summariesRoot, dailyPathFor, topicPathFor, TOPICS_DIR, INDEX_FILE, STATE_FILE, DAILY_DIR, ARCHIVE_DIR } from "../../workspace/journal/paths.js";
 
-import { statSync } from "node:fs";
-
 const root = (rootOverride?: string) => rootOverride ?? workspacePath;
 
-export function journalStateExists(rootOverride?: string): boolean {
+// Returns whatever the state file holds; `parseState` in
+// `workspace/journal/state.ts` is what turns it into a `JournalState`.
+export async function readJournalState(fallback: unknown, rootOverride?: string): Promise<unknown> {
   const filePath = path.join(summariesRoot(root(rootOverride)), STATE_FILE);
   try {
-    statSync(filePath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export async function readJournalState<T>(fallback: T, rootOverride?: string): Promise<T> {
-  const filePath = path.join(summariesRoot(root(rootOverride)), STATE_FILE);
-  try {
-    return JSON.parse(await fsp.readFile(filePath, "utf-8")) as T;
+    return JSON.parse(await fsp.readFile(filePath, "utf-8"));
   } catch (err) {
     if (isEnoent(err)) return fallback;
     log.error("journal-io", "readJournalState failed", { error: String(err) });

@@ -46,7 +46,7 @@
       <div
         v-for="item in displayItems"
         :key="item.key"
-        :ref="(element) => setItemRefForMembers(item.members, element as HTMLElement | null)"
+        :ref="(element) => setItemRefForMembers(item.members, element)"
         class="bg-white rounded-lg border transition-colors"
         :class="item.members.some((m) => m.uuid === selectedResultUuid) ? 'border-blue-400 ring-2 ring-blue-200' : 'border-gray-200'"
       >
@@ -69,24 +69,21 @@
            rounded/border/shadow box, role header) so only the stack
            card's own border shows.
 
-           We render the upstream OriginalView directly rather than our
-           local TextResponseView wrapper, so we lose the wrapper's
-           "open external links in a new tab" click handler. Attach
-           the same handler here via @click.capture so cross-origin
-           links in assistant Markdown don't navigate the SPA away. -->
-        <div v-if="isTextResponse(item.head)" class="stack-text-response" @click.capture="handleExternalLinkClick">
-          <TextResponseOriginalView :selected-result="item.head" />
+           The upstream OriginalView already owns the external-link +
+           workspace-path click handling (its own @click.capture), so we must
+           NOT add another here — a second capture-phase handler on this
+           wrapper fired first and opened every external link in TWO tabs.
+           `@update-result` is wired so edits made in the card's editor
+           actually persist instead of vanishing. -->
+        <div v-if="isTextResponse(item.head)" class="stack-text-response">
+          <TextResponseOriginalView :selected-result="item.head" @update-result="forwardResultUpdate" />
         </div>
         <!-- Document-like plugins: let the content flow at its natural
            height by overriding the plugin's internal h-full / overflow
            / flex-1 via the .stack-natural scoped styles below. For
            plugins that embed iframes (e.g. presentHtml) we also size
            each iframe to its content after load. -->
-        <div
-          v-else-if="isStackNatural(item.head.toolName)"
-          :ref="(element) => setNaturalWrapperRef(item.head.uuid, element as HTMLElement | null)"
-          class="stack-natural"
-        >
+        <div v-else-if="isStackNatural(item.head.toolName)" :ref="(element) => setNaturalWrapperRef(item.head.uuid, element)" class="stack-natural">
           <component
             :is="getPlugin(item.head.toolName)?.viewComponent"
             v-if="getPlugin(item.head.toolName)?.viewComponent"
@@ -94,7 +91,7 @@
             :selected-result="item.head"
             :send-text-message="sendTextMessage"
             :google-map-key="googleMapKeyFor(item.head.toolName)"
-            @update-result="(r: ToolResultComplete) => emit('updateResult', r)"
+            @update-result="forwardResultUpdate"
           />
         </div>
         <!-- Other plugins: fixed height wrapper so plugins that rely on
@@ -110,7 +107,7 @@
             :results="item.isGroup ? item.members : undefined"
             :send-text-message="sendTextMessage"
             :google-map-key="googleMapKeyFor(item.head.toolName)"
-            @update-result="(r: ToolResultComplete) => emit('updateResult', r)"
+            @update-result="forwardResultUpdate"
           />
           <pre v-else class="h-full overflow-auto p-4 text-xs text-gray-500 whitespace-pre-wrap">{{ JSON.stringify(item.head, null, 2) }}</pre>
         </div>
@@ -120,14 +117,14 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onUnmounted } from "vue";
+import { ref, computed, watch, nextTick, onMounted, onUnmounted, type ComponentPublicInstance } from "vue";
 import { useI18n } from "vue-i18n";
 import { getPlugin } from "../tools";
 import { TOOL_NAMES, type ToolName } from "../config/toolNames";
-import type { ToolResultComplete } from "gui-chat-protocol/vue";
+import type { ToolResult, ToolResultComplete } from "gui-chat-protocol/vue";
 import { View as TextResponseOriginalView } from "../plugins/textResponse/index";
-import { handleExternalLinkClick } from "../utils/dom/externalLink";
 import { clampIframeHeight } from "../utils/dom/iframeHeightClamp";
+import { isNearBottom } from "../utils/dom/scrollable";
 import type { TextResponseData } from "../plugins/textResponse/types";
 import { formatSmartTime } from "../utils/format/date";
 import { isRecord } from "../utils/types";
@@ -201,9 +198,9 @@ const props = defineProps<{
   /** Role's sample queries (already translated). Rendered as
    *  click-to-send suggestions in the empty state so a fresh stack
    *  chat matches the single-layout PageChatComposer experience. */
-  queries?: readonly string[];
-  sessionRoleName?: string;
-  sessionRoleIcon?: string;
+  queries?: readonly string[] | undefined;
+  sessionRoleName?: string | undefined;
+  sessionRoleIcon?: string | undefined;
   layoutMode: LayoutMode;
   showRightSidebar: boolean;
   /** Google Maps JS API key forwarded from `App.vue` to plugin Views
@@ -231,15 +228,36 @@ const emit = defineEmits<{
 }>();
 
 const containerRef = ref<HTMLDivElement | null>(null);
+// Auto-follow gate: true while the reader is at the bottom. Updated from the
+// container's scroll handler (#2179).
+const stickToBottom = ref(true);
 const itemRefs = new Map<string, HTMLElement>();
 const naturalWrapperRefs = new Map<string, HTMLElement>();
+
+// A plugin view emits `ToolResult`, whose `toolName` is optional; the parent
+// only accepts a complete result. Check at runtime instead of asserting the
+// narrower type in the template — an edit from a result that somehow lost its
+// toolName has nothing to update and is dropped rather than forwarded.
+function forwardResultUpdate(result: ToolResult): void {
+  const { toolName, uuid } = result;
+  if (typeof toolName !== "string" || typeof uuid !== "string") return;
+  emit("updateResult", { ...result, toolName, uuid });
+}
 
 function setItemRef(uuid: string, element: HTMLElement | null): void {
   if (element) itemRefs.set(uuid, element);
   else itemRefs.delete(uuid);
 }
 
-function setNaturalWrapperRef(uuid: string, element: HTMLElement | null): void {
+// What Vue hands a `:ref` callback: an element, a mounted component instance,
+// or null on unmount. Only the element case carries the DOM node these
+// setters store.
+type VueRefTarget = Element | ComponentPublicInstance | null;
+
+const asHtmlElement = (target: VueRefTarget): HTMLElement | null => (target instanceof HTMLElement ? target : null);
+
+function setNaturalWrapperRef(uuid: string, target: VueRefTarget): void {
+  const element = asHtmlElement(target);
   if (element) {
     naturalWrapperRefs.set(uuid, element);
     nextTick(() => sizeIframesIn(element));
@@ -265,7 +283,8 @@ const displayItems = computed(() => buildStackDisplayItems(props.toolResults, gr
 // Register the group card element under EVERY member uuid so the
 // scroll-spy and scroll-to-selection logic (which key on individual
 // result uuids) resolve any member to this one card.
-function setItemRefForMembers(members: ToolResultComplete[], element: HTMLElement | null): void {
+function setItemRefForMembers(members: ToolResultComplete[], target: VueRefTarget): void {
+  const element = asHtmlElement(target);
   for (const member of members) setItemRef(member.uuid, element);
 }
 
@@ -311,11 +330,15 @@ function sizeIframesIn(wrapper: HTMLElement): void {
 // flood of messages from an untrusted (sandboxed but script-enabled)
 // iframe into parent-thread DoS. WeakMap key keeps the contentWindow
 // reference weak so it doesn't pin removed iframes.
-const iframesByContentWindow = new WeakMap<Window, HTMLIFrameElement>();
+// Keyed by what `MessageEvent.source` actually hands us rather than by
+// `Window`: a sandboxed cross-origin iframe's WindowProxy fails
+// `instanceof Window`, so the lookup has to match by identity instead.
+type IframeMessageSource = NonNullable<MessageEvent["source"]>;
+const iframesByContentWindow = new WeakMap<IframeMessageSource, HTMLIFrameElement>();
 const pendingIframeHeightsPx = new Map<HTMLIFrameElement, number>();
 let pendingHeightFlushRafId: number | null = null;
 
-function findIframeForSourceWindow(source: Window): HTMLIFrameElement | null {
+function findIframeForSourceWindow(source: IframeMessageSource): HTMLIFrameElement | null {
   const cached = iframesByContentWindow.get(source);
   if (cached && cached.isConnected) return cached;
   for (const wrapper of naturalWrapperRefs.values()) {
@@ -353,13 +376,13 @@ function flushPendingIframeHeights(): void {
 // one when the next animation frame fires.
 function handleIframeHeightMessage(event: MessageEvent): void {
   const { data } = event;
-  if (!data || typeof data !== "object") return;
-  if ((data as { type?: unknown }).type !== "mc-iframe-height") return;
-  const reported = (data as { height?: unknown }).height;
+  if (!isRecord(data)) return;
+  if (data.type !== "mc-iframe-height") return;
+  const reported = data.height;
   if (typeof reported !== "number") return;
   const { source } = event;
-  if (!source || typeof source !== "object" || !("postMessage" in source)) return;
-  const iframe = findIframeForSourceWindow(source as Window);
+  if (!source) return;
+  const iframe = findIframeForSourceWindow(source);
   if (!iframe) return;
   const heightPx = clampIframeHeight(reported, window.innerHeight);
   if (heightPx <= 0) return;
@@ -445,6 +468,11 @@ function computeActiveUuidFromScroll(): string | null {
 
 function onContainerScroll(): void {
   if (suppressScrollSync) return;
+  // Only a genuine user scroll moves the auto-follow gate. Programmatic
+  // scrolls are suppressed above — otherwise following would cancel itself:
+  // the newest-card jump lands away from the bottom, which would read as
+  // "the user scrolled up" and stop the next chunk from arriving.
+  if (containerRef.value) stickToBottom.value = isNearBottom(containerRef.value);
   if (scrollSpyRafId !== null) return;
   scrollSpyRafId = requestAnimationFrame(() => {
     scrollSpyRafId = null;
@@ -490,7 +518,9 @@ const latestResultScrollKey = computed(() => {
 
 watch(latestResultScrollKey, () => {
   nextTick(() => {
-    if (containerRef.value) {
+    // Streaming fires this on every chunk — only follow while the reader is
+    // still parked at the bottom, so scrolling up to read stays put (#2179).
+    if (containerRef.value && stickToBottom.value) {
       beginSuppressScrollSync();
       const newest = props.toolResults[props.toolResults.length - 1];
       const target = resolveLatestScrollTarget(displayItems.value, newest, (result) => result.uuid);

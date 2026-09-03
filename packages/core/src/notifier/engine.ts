@@ -19,6 +19,7 @@
 // still wins and the failure is logged. Active is the source of
 // truth; history is an audit aid.
 
+import type { MinimalLogger } from "@mulmoclaude/common";
 import { randomUUID } from "node:crypto";
 import { loadActive, loadHistory, saveActive, saveHistory, type WriteJson } from "./store.js";
 import { validatePublishInput } from "./validate.js";
@@ -39,10 +40,7 @@ export { NOTIFIER_LIMITS, validatePublishInput } from "./validate.js";
 /** Minimal logger the engine needs. The host passes its structured
  *  logger; absent one, failures are swallowed (the engine never throws
  *  on a fan-out/persist-best-effort path). */
-export interface NotifierLogger {
-  warn: (message: string, data?: Record<string, unknown>) => void;
-  error: (message: string, data?: Record<string, unknown>) => void;
-}
+export type NotifierLogger = Pick<MinimalLogger, "warn" | "error">;
 
 export interface NotifierConfig {
   /** Atomic JSON writer (the host's `writeJsonAtomic`). */
@@ -172,27 +170,34 @@ function requireWriteJson(): WriteJson {
   return config.writeJson;
 }
 
-function applyBatchMutations(batch: Waiter[], state: NotifierFile): MutationResult[] {
+/** A waiter carried alongside the outcome of its own mutation, so settling can
+ *  never pair a result with the wrong caller's promise. */
+interface SettledMutation {
+  waiter: Waiter;
+  result: MutationResult;
+}
+
+function applyBatchMutations(batch: Waiter[], state: NotifierFile): SettledMutation[] {
   return batch.map((waiter) => {
     try {
-      return { ok: true, outcome: waiter.mutate(state) };
+      return { waiter, result: { ok: true, outcome: waiter.mutate(state) } };
     } catch (err) {
-      return { ok: false, error: err };
+      return { waiter, result: { ok: false, error: err } };
     }
   });
 }
 
-function collectEvents(results: MutationResult[]): NotifierEvent[] {
+function collectEvents(settled: SettledMutation[]): NotifierEvent[] {
   const events: NotifierEvent[] = [];
-  for (const result of results) {
+  for (const { result } of settled) {
     if (result.ok && result.outcome !== null) events.push(result.outcome.event);
   }
   return events;
 }
 
-function collectHistoryEntries(results: MutationResult[]): NotifierHistoryEntry[] {
+function collectHistoryEntries(settled: SettledMutation[]): NotifierHistoryEntry[] {
   const entries: NotifierHistoryEntry[] = [];
-  for (const result of results) {
+  for (const { result } of settled) {
     if (result.ok && result.outcome !== null && result.outcome.historyEntry) {
       entries.push(result.outcome.historyEntry);
     }
@@ -200,13 +205,12 @@ function collectHistoryEntries(results: MutationResult[]): NotifierHistoryEntry[
   return entries;
 }
 
-function settleBatch(batch: Waiter[], results: MutationResult[]): void {
+function settleBatch(settled: SettledMutation[]): void {
   // Resolves come AFTER any emits so subscribers see the event
   // before the caller's `await` returns.
-  for (let index = 0; index < batch.length; index += 1) {
-    const result = results[index];
-    if (result.ok) batch[index].resolve();
-    else batch[index].reject(result.error);
+  for (const { waiter, result } of settled) {
+    if (result.ok) waiter.resolve();
+    else waiter.reject(result.error);
   }
 }
 
@@ -231,9 +235,9 @@ async function processBatch(batch: Waiter[]): Promise<void> {
     rejectBatch(batch, err);
     return;
   }
-  const results = applyBatchMutations(batch, state);
-  const events = collectEvents(results);
-  const historyEntries = collectHistoryEntries(results);
+  const settled = applyBatchMutations(batch, state);
+  const events = collectEvents(settled);
+  const historyEntries = collectHistoryEntries(settled);
 
   if (events.length > 0) {
     try {
@@ -255,7 +259,7 @@ async function processBatch(batch: Waiter[]): Promise<void> {
     }
     for (const event of events) emit(event);
   }
-  settleBatch(batch, results);
+  settleBatch(settled);
 }
 
 async function drain(): Promise<void> {
@@ -290,10 +294,22 @@ function buildHistoryEntry(entry: NotifierEntry, terminalType: "cleared" | "canc
 
 // ── Public API ────────────────────────────────────────────────────
 
+/** The optional half of a publish input, with unset keys left OUT rather than
+ *  written as `undefined` — an entry is persisted and re-read through JSON,
+ *  where an unset field carries no key at all. */
+function optionalPublishFields<TPluginData>(input: PublishInput<TPluginData>): Partial<NotifierEntry<TPluginData>> {
+  return {
+    ...(input.lifecycle !== undefined ? { lifecycle: input.lifecycle } : {}),
+    ...(input.body !== undefined ? { body: input.body } : {}),
+    ...(input.navigateTarget !== undefined ? { navigateTarget: input.navigateTarget } : {}),
+    ...(input.pluginData !== undefined ? { pluginData: input.pluginData } : {}),
+  };
+}
+
 export async function publish<TPluginData = unknown>(input: PublishInput<TPluginData>): Promise<{ id: string }> {
   // Validate at the engine boundary so plugin-runtime callers and
   // HTTP callers hit the same wall.
-  const validationError = validatePublishInput(input as PublishInput);
+  const validationError = validatePublishInput(input);
   if (validationError) {
     throw new Error(`notifier.publish: ${validationError}`);
   }
@@ -302,42 +318,38 @@ export async function publish<TPluginData = unknown>(input: PublishInput<TPlugin
     id: entryId,
     pluginPkg: input.pluginPkg,
     severity: input.severity,
-    lifecycle: input.lifecycle,
     title: input.title,
-    body: input.body,
-    navigateTarget: input.navigateTarget,
-    pluginData: input.pluginData,
     createdAt: new Date().toISOString(),
+    ...optionalPublishFields(input),
   };
   await enqueue((state) => {
-    state.entries[entryId] = entry as NotifierEntry;
-    return { event: { type: "published", entry: entry as NotifierEntry } };
+    state.entries[entryId] = entry;
+    return { event: { type: "published", entry } };
   });
   return { id: entryId };
 }
 
-export async function clear(entryId: string): Promise<void> {
+/** Remove an active entry and record its terminal history. `clear`
+ *  (user dismissed) and `cancel` (producer withdrew) differ only in the
+ *  emitted event / history reason. No-op when the id is unknown. */
+async function terminateEntry(entryId: string, reason: "cleared" | "cancelled"): Promise<void> {
   await enqueue((state) => {
     const entry = state.entries[entryId];
     if (!entry) return null;
     state.entries = removeEntry(state, entryId);
     return {
-      event: { type: "cleared", id: entryId },
-      historyEntry: buildHistoryEntry(entry, "cleared"),
+      event: reason === "cleared" ? { type: "cleared", id: entryId } : { type: "cancelled", id: entryId },
+      historyEntry: buildHistoryEntry(entry, reason),
     };
   });
 }
 
+export async function clear(entryId: string): Promise<void> {
+  await terminateEntry(entryId, "cleared");
+}
+
 export async function cancel(entryId: string): Promise<void> {
-  await enqueue((state) => {
-    const entry = state.entries[entryId];
-    if (!entry) return null;
-    state.entries = removeEntry(state, entryId);
-    return {
-      event: { type: "cancelled", id: entryId },
-      historyEntry: buildHistoryEntry(entry, "cancelled"),
-    };
-  });
+  await terminateEntry(entryId, "cancelled");
 }
 
 /** In-place update for an active entry. Only the fields present on

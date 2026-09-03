@@ -1,5 +1,5 @@
 // Dispatch for `kind: "agent"` collection actions (plan step ③ of
-// plans/collection-ontology.md): the button launches a HIDDEN worker
+// plans/done/collection-ontology.md): the button launches a HIDDEN worker
 // (origin `system` — never in the session list) seeded exactly like the
 // action's chat twin, and the worker edits records via manageCollection
 // and finishes silently. The user-facing contract mirrors agent ingest:
@@ -24,7 +24,7 @@ import { publish as publishNotifier, clear as clearNotifier } from "@mulmoclaude
 import { agentActionRunKey } from "@mulmoclaude/core/collection";
 import { publishCollectionChange } from "@mulmoclaude/core/collection/server";
 import { log } from "../../system/logger/index.js";
-import type { CollectionAction, LoadedCollection } from "../../workspace/collections/index.js";
+import type { CollectionSeededAction, LoadedCollection } from "../../workspace/collections/index.js";
 
 export { agentActionRunKey };
 
@@ -34,7 +34,7 @@ export interface AgentActionDeps {
     message: string;
     roleId: string;
     hidden: boolean;
-    onComplete?: (outcome: { didError: boolean }) => void | Promise<void>;
+    onComplete?: ((outcome: { didError: boolean }) => void | Promise<void>) | undefined;
   }) => Promise<SpawnSystemWorkerResult>;
   publishChange: (slug: string) => void;
   notifyFailure: (title: string, body: string, slug: string) => Promise<string>;
@@ -98,16 +98,23 @@ function clearRunning(slug: string, key: string): void {
  *  channel so the client refetches (clearing its spinner even when the
  *  failed worker wrote nothing). Best-effort — runs in the agent run's
  *  teardown and must never throw. */
-async function onWorkerComplete(collection: LoadedCollection, action: CollectionAction, key: string, didError: boolean, deps: AgentActionDeps): Promise<void> {
+async function onWorkerComplete(
+  collection: LoadedCollection,
+  action: CollectionSeededAction,
+  key: string,
+  didError: boolean,
+  deps: AgentActionDeps,
+): Promise<void> {
   clearRunning(collection.slug, key);
   const bellKey = `${collection.slug}\n${key}`;
+  const existingBell = failureBells.get(bellKey);
   try {
-    if (didError && !failureBells.has(bellKey)) {
+    if (didError && existingBell === undefined) {
       const body = `“${action.label}” on “${collection.schema.title}” (${collection.slug}) failed. Open the collection to retry.`;
       failureBells.set(bellKey, await deps.notifyFailure("Collection action failed", body, collection.slug));
     }
-    if (!didError && failureBells.has(bellKey)) {
-      await deps.clearNotification(failureBells.get(bellKey) as string);
+    if (!didError && existingBell !== undefined) {
+      await deps.clearNotification(existingBell);
       failureBells.delete(bellKey);
     }
   } catch (err) {
@@ -131,7 +138,7 @@ export type DispatchAgentActionResult = { ok: true } | { ok: false; error: strin
  *  error clears the guard and reports `ok: false` so the button un-sticks
  *  and the route answers honestly. */
 export async function dispatchAgentAction(
-  args: { collection: LoadedCollection; action: CollectionAction; seed: string; itemId?: string },
+  args: { collection: LoadedCollection; action: CollectionSeededAction; seed: string; itemId?: string | undefined },
   deps: AgentActionDeps = defaultDeps,
 ): Promise<DispatchAgentActionResult> {
   const { collection, action, itemId } = args;

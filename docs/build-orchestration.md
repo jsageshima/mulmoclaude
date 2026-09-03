@@ -2,14 +2,17 @@
 
 Read this when adding a new workspace package, debugging a "Cannot find module" cold-install error, or touching `scripts/build-workspaces.mjs`. The dependency-direction rule that the tier order enforces is in [`CLAUDE.md`](../CLAUDE.md#package-dependency-direction-always-apply).
 
-The script runs **four tiers in order**:
+The script runs **five tiers in order**:
 
-1. `@mulmobridge/protocol` + `@receptron/task-scheduler` — no internal deps, run in parallel
-2. `@mulmobridge/{client, chat-service, mock-server}` — depend on tier 1
+0. `@mulmoclaude/common` — alone, and first. The zero-dep leaf every other tier may import; `@mulmoclaude/markdown-utils` takes a real dependency on it (`escapeHtml`, #2483), so it cannot share tier 1's parallel group without racing that package's `tsc`.
+1. `@mulmobridge/protocol` + `@mulmobridge/web-push` + `@mulmobridge/webhook-runtime` + `@receptron/task-scheduler` + `@mulmoclaude/markdown-utils` — no deps beyond tier 0, run in parallel
+2. `@mulmobridge/{client, chat-service, mock-server}` + `@mulmoclaude/core` — depend on tiers 0-1
 3. **All bridges** under `packages/bridges/*` whose name starts with `@mulmobridge/` and has a `build` script
 4. **All runtime plugins** under `packages/plugins/*` whose name starts with `@mulmoclaude/` AND ends with `-plugin` and has a `build` script
 
-Tiers 3 and 4 are auto-discovered by `scripts/build-workspaces.mjs`. Tiers 1 and 2 stay explicit in `package.json` because their dep-graph order can't be globbed.
+Tiers 3 and 4 are auto-discovered by `scripts/build-workspaces.mjs`. Tiers 0-2 stay explicit in `package.json` because their dep-graph order can't be globbed.
+
+**Before adding a workspace-internal dep to a tier-0/1/2 package**, check that the target builds in an EARLIER tier. Two packages in the same `concurrently` group are genuinely parallel — a `tsc` consumer starting before its producer emits `dist/*.d.ts` fails cold, and passes on a warm tree, so the breakage only ever shows up in CI.
 
 ## Adding a new workspace
 
@@ -22,6 +25,39 @@ Tiers 3 and 4 are auto-discovered by `scripts/build-workspaces.mjs`. Tiers 1 and
 ## The `@mulmoclaude/foo-plugin` naming trap
 
 NEVER name a non-runtime-plugin package `@mulmoclaude/foo-plugin` (e.g. a helper library). The build driver will try to run its `build` script in tier 4, after every consumer has already been built. Pick a different name (`@mulmoclaude/foo`, `@mulmoclaude/foo-helpers`, …) or fold it into `@mulmoclaude/core`.
+
+## Touching `packages/core` invalidates a committed artifact
+
+`server/build/dispatcher.mjs` is an esbuild bundle **committed to git**, and CI
+gates it (`Verify built hook bundles are up-to-date` runs `yarn build` then
+`git diff --exit-code`). The bundle records core's vite chunk filename as a
+source annotation, so **any** change to `packages/core` — or to what it bundles
+in, i.e. `@mulmoclaude/common` and `@mulmoclaude/markdown-utils` — shifts that
+line and the gate fails with a one-line diff:
+
+```diff
+-// packages/core/dist/dist-Cwk0e12G.js
++// packages/core/dist/dist-DfFWwikm.js
+```
+
+Regenerate and commit it in the same PR:
+
+```bash
+yarn build:packages && yarn build:hooks
+git add server/build/dispatcher.mjs
+```
+
+Two traps, both hit repeatedly during #2692:
+
+- **Verify your tree reproduces the CURRENT artifact before trusting a new
+  hash.** In a git worktree whose `node_modules` is a symlink to another
+  checkout, `@mulmoclaude/*` resolves to _that_ checkout's sources, so the hash
+  you generate describes someone else's tree. Revert to the base commit, build,
+  and confirm `git diff --exit-code` passes before generating the real value.
+- **On a merge conflict here, regenerate — don't pick a side.** When two PRs
+  both touch core, each carries a different hash and neither is correct for the
+  merge result. Resolve by running the two commands above on the merged tree;
+  that is the only value the gate accepts.
 
 ## yarn 4 compatibility
 

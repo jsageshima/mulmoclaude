@@ -20,6 +20,13 @@ Sous le capot, MulmoClaude est une plateforme d'applications AI-natives : les ca
 
 > **[How AI-Native Applications Should Be Built](MANIFEST.md)** — la thèse architecturale, UX et protocolaire derrière MulmoClaude.
 
+## 📣 Actualités
+
+Les nouvelles versions et fonctionnalités sont annoncées **en japonais** sur X.
+
+- [Singularity Society (@SingularitySoci)](https://x.com/SingularitySoci) — annonces de versions et de nouvelles fonctionnalités
+- [Satoshi Nakajima (@snakajima)](https://x.com/snakajima) — propriétaire de MulmoClaude
+
 ## Démarrage rapide
 
 ```bash
@@ -54,6 +61,8 @@ yarn dev
 ```
 
 Ouvrez [http://localhost:5173](http://localhost:5173). Voir [`docs/developer.md`](docs/developer.md) pour l'architecture et les scripts.
+
+> **L'interface paraît cassée ou sans style ?** Icônes affichées en toutes lettres, `404` sur `dist/*`, `401` après un redémarrage — voir [`docs/troubleshooting.md`](docs/troubleshooting.md).
 
 ## Que pouvez-vous faire ?
 
@@ -663,6 +672,7 @@ La documentation complète se trouve dans [`docs/`](docs/README.md). Voici les p
 | [Bridge Protocol](docs/bridge-protocol.md)         | Spécification au niveau du fil pour écrire de nouveaux ponts de messagerie |
 | [Sandbox Credentials](docs/sandbox-credentials.md) | Transfert d'identifiants du bac à sable Docker (SSH, GitHub CLI)           |
 | [Logging](docs/logging.md)                         | Niveaux de log, formats, rotation des fichiers                             |
+| [Troubleshooting](docs/troubleshooting.md)         | Problèmes d'installation — interface cassée, `404` sur `dist/*`, Windows/OneDrive, `401` après redémarrage, avertissements au démarrage |
 | [CHANGELOG](docs/CHANGELOG.md)                     | Historique des versions                                                    |
 
 ## Licence

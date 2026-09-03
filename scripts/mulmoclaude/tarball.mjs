@@ -61,7 +61,7 @@ export function allocateRandomPort() {
         reject(new Error("allocateRandomPort: server.address() returned null"));
         return;
       }
-      const port = address.port;
+      const { port } = address;
       server.close(() => resolve(port));
     });
   });
@@ -108,7 +108,7 @@ function defaultSleep(delayMs) {
 // filesystem. `overrides` (npm `overrides`) redirects the launcher's
 // first-party workspace deps to local `file:` tarballs so the install
 // resolves them from the just-built workspace instead of the public
-// registry — see packWorkspaceOverrides / plans/feat-smoke-local-registry.md.
+// registry — see packWorkspaceOverrides / plans/done/feat-smoke-local-registry.md.
 export function buildInstallerPackageJson({ tarballName, overrides } = {}) {
   const pkg = {
     name: "mulmoclaude-smoke-installer",
@@ -218,7 +218,7 @@ export function toFileSpecifier(tarballPath, sep = path.sep) {
 // return an npm `overrides` map { name: "file:<abs tarball>" }. This is what lets
 // the smoke install a launcher pinned to a bumped-but-unpublished shared package
 // (e.g. @mulmoclaude/core@0.12.0) without that version existing on public npm —
-// see plans/feat-smoke-local-registry.md.
+// see plans/done/feat-smoke-local-registry.md.
 export async function packWorkspaceOverrides({ root, packDir, runCommandImpl = runCommand, enumerateImpl = enumerateWorkspacePackages, packTimeoutMs } = {}) {
   const packages = await enumerateImpl(root);
   const closure = computeFirstPartyClosure(packages, LAUNCHER_NAME);
@@ -378,7 +378,7 @@ export async function probeRuntimePlugins({
 // single-shot probe — callers see the result without it (keeps the
 // public shape stable for unit tests and the smoke driver).
 function stripRetryable(result) {
-  const { retryable: _retryable, ...rest } = result;
+  const { retryable: __retryable, ...rest } = result;
   return rest;
 }
 
@@ -423,7 +423,13 @@ async function runRuntimePluginsProbeOnce({ port, token, fetchImpl, expectedDevP
       // The race we're actually fixing: route is wired, body shape
       // is right, but the IIFE hasn't registered yet. Retry.
       const seen = body.plugins.map((entry) => `${entry.name}@${entry.version}`).join(", ");
-      return { ok: false, status: 200, plugins: body.plugins.length, lastError: `dev plugin "${expectedDevPlugin}@dev" not in list — saw: ${seen}`, retryable: true };
+      return {
+        ok: false,
+        status: 200,
+        plugins: body.plugins.length,
+        lastError: `dev plugin "${expectedDevPlugin}@dev" not in list — saw: ${seen}`,
+        retryable: true,
+      };
     }
   }
   return { ok: true, status: 200, plugins: body.plugins.length, lastError: null, retryable: false };
@@ -482,7 +488,7 @@ export async function verifySandboxFiles({ workDir, files = REQUIRED_SANDBOX_FIL
 // workspace deps are packed to local tarballs and pinned via `overrides` so the
 // install resolves them from the just-built workspace, not the public registry —
 // otherwise a launcher pinned to a bumped-but-unpublished shared package would
-// fail with ETARGET (plans/feat-smoke-local-registry.md).
+// fail with ETARGET (plans/done/feat-smoke-local-registry.md).
 async function installTarball({ workDir, tarballAbsolutePath, installTimeoutMs, root, packTimeoutMs }) {
   const packDir = path.join(workDir, "local-deps");
   await mkdir(packDir, { recursive: true });
@@ -619,7 +625,7 @@ export async function runTarballSmoke({
     }
     const resolvedPort = port ?? (await allocateRandomPort());
     const booted = await bootAndProbe({ workDir: runDir, port: resolvedPort, bootTimeoutMs, logFile: resolvedLog, extraArgs });
-    child = booted.child;
+    ({ child } = booted);
     let pluginProbe = null;
     if (booted.probe.ok) {
       const token = await readTokenFromLauncherLog({ logFile: resolvedLog });
@@ -632,7 +638,7 @@ export async function runTarballSmoke({
       port: resolvedPort,
       attempts: booted.probe.attempts,
       elapsedMs: booted.probe.elapsedMs,
-      lastError: overallOk ? null : (pluginProbe && !pluginProbe.ok ? `runtime plugin probe failed: ${pluginProbe.lastError}` : booted.probe.lastError),
+      lastError: overallOk ? null : pluginProbe && !pluginProbe.ok ? `runtime plugin probe failed: ${pluginProbe.lastError}` : booted.probe.lastError,
       tarballPath,
       workDir: runDir,
       logFile: resolvedLog,
@@ -661,7 +667,9 @@ export async function runTarballSmoke({
 export async function main() {
   const result = await runTarballSmoke();
   if (result.ok) {
-    console.log(`[mulmoclaude:tarball] OK — HTTP 200 on port ${result.port} after ${result.attempts} attempt(s) (${result.elapsedMs}ms); runtime plugins=${result.pluginProbe?.plugins ?? 0}`);
+    console.log(
+      `[mulmoclaude:tarball] OK — HTTP 200 on port ${result.port} after ${result.attempts} attempt(s) (${result.elapsedMs}ms); runtime plugins=${result.pluginProbe?.plugins ?? 0}`,
+    );
     return 0;
   }
   console.error(`[mulmoclaude:tarball] FAIL — ${result.lastError}`);

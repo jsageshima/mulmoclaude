@@ -6,17 +6,18 @@
 
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "fs";
+
 import path from "path";
-import { tmpdir } from "os";
+
 import type { Request, Response, NextFunction } from "express";
 import { __resetForTests, generateAndWriteToken } from "../../server/api/auth/token.js";
 import { clampCapabilities, isViewDataPath, mintViewToken, requireViewToken, verifyViewToken, VIEW_TOKEN_TTL_MS } from "../../server/api/auth/viewToken.js";
+import { makeTempDir } from "../helpers/tempDir.js";
 
 let tmpDir = "";
 
 beforeEach(async () => {
-  tmpDir = mkdtempSync(path.join(tmpdir(), "mulmo-viewtoken-test-"));
+  tmpDir = makeTempDir("mulmo-viewtoken-test-");
   __resetForTests();
   await generateAndWriteToken(path.join(tmpDir, ".session-token"));
 });
@@ -107,10 +108,25 @@ describe("viewToken — isViewDataPath", () => {
     assert.equal(isViewDataPath("/api/collections/my-slug/view-data"), true);
   });
 
+  it("matches the token-scoped mutate-action path (both mount bases)", () => {
+    assert.equal(isViewDataPath("/collections/my-slug/view-data/actions/assign"), true);
+    assert.equal(isViewDataPath("/api/collections/my-slug/view-data/actions/assign"), true);
+    // The aggregation-query endpoint — missing from this matcher, the route
+    // is unreachable from sandboxed views (Codex P1 on #2163).
+    assert.equal(isViewDataPath("/collections/my-slug/view-data/query"), true);
+    assert.equal(isViewDataPath("/api/collections/my-slug/view-data/query"), true);
+    // The image-thumbnail endpoint — same failure mode (Codex P1 on #2204).
+    assert.equal(isViewDataPath("/collections/my-slug/view-data/image"), true);
+    assert.equal(isViewDataPath("/api/collections/my-slug/view-data/image"), true);
+  });
+
   it("does not match sibling collection routes", () => {
     assert.equal(isViewDataPath("/api/collections/my-slug/items"), false);
     assert.equal(isViewDataPath("/api/collections/my-slug/view-token"), false);
     assert.equal(isViewDataPath("/api/collections/my-slug/view-data/extra"), false);
+    // The bearer-guarded item-action route must NOT be token-exempt.
+    assert.equal(isViewDataPath("/api/collections/my-slug/items/x/actions/assign"), false);
+    assert.equal(isViewDataPath("/api/collections/my-slug/view-data/actions/assign/extra"), false);
   });
 });
 

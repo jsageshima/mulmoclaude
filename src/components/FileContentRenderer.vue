@@ -259,7 +259,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, watch, type Component } from "vue";
+import { computed, defineAsyncComponent, ref, toRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import TextResponseView from "../plugins/textResponse/View.vue";
 import SystemFileBanner from "./SystemFileBanner.vue";
@@ -268,23 +268,22 @@ import type { ToolResultComplete } from "gui-chat-protocol/vue";
 import type { TextResponseData } from "../plugins/textResponse/types";
 import { JSON_TOKEN_CLASS } from "../utils/format/jsonSyntax";
 import type { JsonToken, JsonlLine } from "../utils/format/jsonSyntax";
-import { formatScalarField, type MarkdownDocView } from "../composables/useMarkdownDoc";
-import { rewriteMarkdownImageRefs } from "../utils/image/rewriteMarkdownImageRefs";
+import { formatScalarField, type MarkdownDocView } from "@mulmoclaude/core/plugin-vue";
+import { rewriteMarkdownImageRefs } from "@mulmoclaude/markdown-utils/image/rewriteMarkdownImageRefs";
 import { API_ROUTES } from "../config/apiRoutes";
 import { useSharePack } from "../composables/useSharePack";
 import { useOpenInOs } from "../composables/useOpenInOs";
-import { toRef } from "vue";
 import { descriptorForPath, jsonEditableByPolicy } from "../config/systemFileDescriptors";
-import { isMarpDocument } from "../utils/markdown/marpDetect";
-import { buildPdfFilename } from "../utils/files/filename";
+import { isMarpDocument } from "@mulmoclaude/markdown-utils/markdown/marpDetect";
+import { buildPdfFilename } from "@mulmoclaude/markdown-utils/files/filename";
 import { MarpView as MarpViewRaw, MarpSplitEditor as MarpSplitEditorRaw } from "@mulmoclaude/markdown-plugin/vue";
 import { wrapWithScope } from "../plugins/scope";
 // MarpView / MarpSplitEditor call useRuntime() (for marpThemes + PDF
 // export via dispatch), so they must mount inside a markdown scope
 // provider — same scope the plugin canvas uses, so both reach the
 // built-in "markdown" dispatch handler (task #6).
-const MarpView = wrapWithScope("markdown", MarpViewRaw as unknown as Component);
-const MarpSplitEditor = wrapWithScope("markdown", MarpSplitEditorRaw as unknown as Component);
+const MarpView = wrapWithScope("markdown", MarpViewRaw);
+const MarpSplitEditor = wrapWithScope("markdown", MarpSplitEditorRaw);
 // Lazy: CodeMirror (~390 KB raw) is only fetched when a user actually
 // opens the inline JSON editor, keeping it out of the initial bundle.
 const JsonEditor = defineAsyncComponent(() => import("./JsonEditor.vue"));

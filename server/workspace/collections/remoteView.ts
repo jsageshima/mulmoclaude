@@ -4,7 +4,7 @@
 // (CSP + postMessage bootstrap — @mulmoclaude/core/remote-view), and enforce
 // the 1 MiB command-document budget. Shared by the `getRemoteView` channel
 // handler and the desktop preview's HTTP route so both serve the IDENTICAL
-// artifact (plans/feat-remote-custom-view.md, decision 2).
+// artifact (plans/done/feat-remote-custom-view.md, decision 2).
 //
 // Discriminated result (not throw) so the HTTP route can map each failure to
 // its status; the channel handler converts non-ok to a thrown error via
@@ -23,19 +23,34 @@ import {
 } from "@mulmoclaude/core/remote-view";
 import { enrichItems } from "@mulmoclaude/core/collection/server";
 import {
-  deleteItem,
-  listItems,
   readCustomViewHtml,
   readCustomViewI18n,
-  readItem,
   safeRecordId,
-  writeItem,
+  storeFor,
   type CollectionCustomView,
   type CollectionItem,
   type CollectionSchema,
+  type CollectionStore,
   type LoadedCollection,
 } from "./index.js";
 import { resolveThumbnail } from "../../utils/files/thumbnail-store.js";
+
+/** Shared head of every remote-view operation. Its non-ok members are shaped to
+ *  be assignable to all three public result types below, so a caller can return
+ *  a refusal straight through without re-mapping it. */
+export type ResolveMobileViewResult =
+  { kind: "ok"; view: CollectionCustomView } | { kind: "view-not-found"; viewId: string } | { kind: "not-mobile"; viewId: string };
+
+/** Look up a declared view and refuse it unless it targets mobile. EVERY remote
+ *  entry point resolves its view through here, so the guard cannot be forgotten
+ *  by a new one: a desktop view's HTML assumes the token/dataUrl contract and
+ *  would just break on the phone — refuse it instead of serving a broken page. */
+export function resolveMobileView(collection: LoadedCollection, viewId: string): ResolveMobileViewResult {
+  const view = (collection.schema.views ?? []).find((entry) => entry.id === viewId);
+  if (!view) return { kind: "view-not-found", viewId };
+  if (view.target !== "mobile") return { kind: "not-mobile", viewId };
+  return { kind: "ok", view };
+}
 
 export interface RemoteViewInfo {
   id: string;
@@ -59,11 +74,9 @@ export interface BuildRemoteViewDeps {
 export const createBuildRemoteView =
   (deps: BuildRemoteViewDeps) =>
   async (collection: LoadedCollection, viewId: string, locale: string): Promise<RemoteViewBuildResult> => {
-    const view = (collection.schema.views ?? []).find((entry) => entry.id === viewId);
-    if (!view) return { kind: "view-not-found", viewId };
-    // A desktop view's HTML assumes the token/dataUrl contract and would just
-    // break on the phone — refuse it instead of serving a broken page.
-    if (view.target !== "mobile") return { kind: "not-mobile", viewId };
+    const resolved = resolveMobileView(collection, viewId);
+    if (resolved.kind !== "ok") return resolved;
+    const { view } = resolved;
     const html = await deps.readCustomViewHtml(collection, view.file);
     if (html === null) return { kind: "file-missing", file: view.file };
     const i18n = view.i18n ? await deps.readCustomViewI18n(collection, view.i18n, locale) : { locale: "", dict: {} };
@@ -87,7 +100,7 @@ export function remoteViewFailureMessage(result: Exclude<RemoteViewBuildResult, 
   return `mobile view srcdoc is ${result.bytes} bytes — over the ${REMOTE_VIEW_MAX_BYTES}-byte command-channel budget; slim the HTML`;
 }
 
-// ── Mutate (phase 4 — plans/feat-remote-writable-view.md) ──
+// ── Mutate (phase 4 — plans/done/feat-remote-writable-view.md) ──
 // A `target: "mobile"` view's update/delete, authorized by its OWN declared
 // surface (editableFields / allowDelete) and enforced HOST-side — the client is
 // never trusted. Shared by the `mutateRemoteViewItem` channel handler (phone)
@@ -108,6 +121,7 @@ export type MutateRemoteViewResult =
   | { kind: "view-not-found"; viewId: string }
   | { kind: "not-mobile"; viewId: string }
   | { kind: "not-writable"; viewId: string }
+  | { kind: "read-only-collection" }
   | { kind: "field-not-editable"; field: string }
   | { kind: "delete-not-allowed" }
   | { kind: "invalid-patch" }
@@ -116,9 +130,7 @@ export type MutateRemoteViewResult =
   | { kind: "path-escape" };
 
 export interface MutateRemoteViewDeps {
-  readItem: typeof readItem;
-  writeItem: typeof writeItem;
-  deleteItem: typeof deleteItem;
+  storeFor: (collection: LoadedCollection) => CollectionStore;
   enrichItems: typeof enrichItems;
   resolveThumbnail: typeof resolveThumbnail;
 }
@@ -126,16 +138,21 @@ export interface MutateRemoteViewDeps {
 export const createMutateRemoteView =
   (deps: MutateRemoteViewDeps) =>
   async (collection: LoadedCollection, viewId: string, request: RemoteViewMutateRequest): Promise<MutateRemoteViewResult> => {
-    const view = (collection.schema.views ?? []).find((entry) => entry.id === viewId);
-    if (!view) return { kind: "view-not-found", viewId };
-    if (view.target !== "mobile") return { kind: "not-mobile", viewId };
+    const resolved = resolveMobileView(collection, viewId);
+    if (resolved.kind !== "ok") return resolved;
+    const { view } = resolved;
+    // A dataSource collection is read-only regardless of what write surface
+    // the view declares — the collection-level rule outranks the view's. The
+    // store encodes it as absent write/delete methods.
+    const store = deps.storeFor(collection);
+    if (!store.write || !store.delete) return { kind: "read-only-collection" };
     if (!isWritableView(view)) return { kind: "not-writable", viewId };
-    return request.op === "delete" ? deleteViaView(deps, collection, view.allowDelete === true, request.id) : updateViaView(deps, collection, view, request);
+    return request.op === "delete" ? deleteViaView(store.delete, view.allowDelete === true, request.id) : updateViaView(deps, store, collection, view, request);
   };
 
-async function deleteViaView(deps: MutateRemoteViewDeps, collection: LoadedCollection, allowDelete: boolean, itemId: string): Promise<MutateRemoteViewResult> {
+async function deleteViaView(remove: NonNullable<CollectionStore["delete"]>, allowDelete: boolean, itemId: string): Promise<MutateRemoteViewResult> {
   if (!allowDelete) return { kind: "delete-not-allowed" };
-  const result = await deps.deleteItem(collection.dataDir, itemId, { slug: collection.slug });
+  const result = await remove(itemId);
   if (result.kind === "invalid-id") return { kind: "invalid-id", id: result.itemId };
   if (result.kind === "path-escape") return { kind: "path-escape" };
   if (result.kind === "not-found") return { kind: "item-not-found", id: result.itemId };
@@ -144,10 +161,13 @@ async function deleteViaView(deps: MutateRemoteViewDeps, collection: LoadedColle
 
 async function updateViaView(
   deps: MutateRemoteViewDeps,
+  store: CollectionStore,
   collection: LoadedCollection,
   view: CollectionCustomView,
   request: Extract<RemoteViewMutateRequest, { op: "update" }>,
 ): Promise<MutateRemoteViewResult> {
+  const { write } = store;
+  if (!write) return { kind: "read-only-collection" }; // unreachable: caller guards presence
   const { primaryKey } = collection.schema;
   const patchKeys = Object.keys(request.patch);
   if (patchKeys.length === 0) return { kind: "invalid-patch" };
@@ -156,17 +176,17 @@ async function updateViaView(
   // desync the file name from the record) even if an author listed it.
   const offending = patchKeys.find((key) => key === primaryKey || !allowed.has(key));
   if (offending) return { kind: "field-not-editable", field: offending };
-  // Classify a bad id BEFORE readItem — which returns null for an unsafe id, a
-  // path-escape, AND a genuinely-missing record alike — so update reports the
-  // same explicit `invalid-id` the delete path does (via deleteItem) instead of
-  // masking it as a 404. (A valid id whose dataDir escapes the workspace can
-  // hold no record, so it still resolves to item-not-found; a real write is
-  // additionally refused by writeItem's own containment guard below.)
+  // Classify a bad id BEFORE the store read — which returns null for an unsafe
+  // id, a path-escape, AND a genuinely-missing record alike — so update reports
+  // the same explicit `invalid-id` the delete path does (via `store.delete`)
+  // instead of masking it as a 404. (A valid id whose data location escapes the
+  // workspace can hold no record, so it still resolves to item-not-found; a
+  // real write is additionally refused by the store's own containment guard.)
   if (safeRecordId(request.id) === null) return { kind: "invalid-id", id: request.id };
-  const existing = await deps.readItem(collection.dataDir, request.id, { slug: collection.slug });
+  const existing = await store.read(request.id);
   if (!existing) return { kind: "item-not-found", id: request.id };
   const merged: CollectionItem = { ...existing, ...request.patch, [primaryKey]: request.id };
-  const result = await deps.writeItem(collection.dataDir, request.id, merged, { slug: collection.slug });
+  const result = await write(request.id, merged);
   if (result.kind === "invalid-id") return { kind: "invalid-id", id: result.itemId };
   if (result.kind === "path-escape") return { kind: "path-escape" };
   if (result.kind === "conflict") return { kind: "item-not-found", id: result.itemId }; // unreachable: refuseOverwrite is false
@@ -180,8 +200,10 @@ async function updateViaView(
   // (same as the page builder) so a record with large text/markdown fields can't
   // push the mutate result over the command-document cap — over budget, the field
   // stays a path (placeholder), never a doc-write failure.
-  const [enriched] = await deps.enrichItems(collection, [result.item]);
-  const item = enriched as RemoteViewItem;
+  // `enrichItems` maps 1:1, so the default is unreachable; it keeps the write's
+  // own (un-enriched) record as the response rather than failing after a
+  // successful persist.
+  const [item = result.item] = await deps.enrichItems(collection, [result.item]);
   // Enrichment can inflate the base item (an `embed` attaches a whole target
   // record, a computed field a large payload). If the base JSON already exceeds
   // the doc budget, no thumbnail-skipping can save it — the write DID persist,
@@ -193,12 +215,12 @@ async function updateViaView(
   if (imageFields.length > 0) {
     await inlineImages([item], imageFields, clampImageMaxEdge(view.imageMaxEdge), deps.resolveThumbnail, REMOTE_VIEW_ITEMS_MAX_BYTES - baseBytes);
   }
-  return { kind: "ok", op: "update", item: item as CollectionItem };
+  return { kind: "ok", op: "update", item };
 }
 
-export const mutateRemoteView = createMutateRemoteView({ readItem, writeItem, deleteItem, enrichItems, resolveThumbnail });
+export const mutateRemoteView = createMutateRemoteView({ storeFor, enrichItems, resolveThumbnail });
 
-// ── Item pages with inlined image thumbnails (phase 5 — plans/feat-remote-view-images.md) ──
+// ── Item pages with inlined image thumbnails (phase 5 — plans/done/feat-remote-view-images.md) ──
 // A mobile view's `getItems`, view-aware so it can inline the `imageFields` its
 // declaration whitelists: derive computed fields → slice/project (the phase-2
 // page semantics) → replace each declared image-type field's workspace path with
@@ -213,7 +235,9 @@ export type RemoteViewItemsResult =
   | { kind: "too-large"; bytes: number };
 
 export interface RemoteViewItemsDeps {
-  listItems: typeof listItems;
+  /** Load every record of the collection — store-aware (file records or a
+   *  `dataSource` CSV's rows), unlike a raw dataDir `listItems`. */
+  listRecords: (collection: LoadedCollection) => Promise<CollectionItem[]>;
   enrichItems: typeof enrichItems;
   resolveThumbnail: typeof resolveThumbnail;
 }
@@ -229,50 +253,150 @@ function inlineFields(view: CollectionCustomView, schema: CollectionSchema, requ
   return declared.filter((name) => schema.fields[name]?.type === "image" && (kept === null || kept.has(name)));
 }
 
-/** Replace declared image paths with thumbnail `data:` URLs in place, stopping
- *  once the accumulated thumbnail bytes would exceed `budget` — a field left as
- *  its path (over budget, unresolvable, or already inlined) counts as `omitted`
- *  and the view renders it as a placeholder. */
-async function inlineImages(
-  items: RemoteViewItem[],
-  fields: string[],
-  maxEdge: number,
-  resolve: typeof resolveThumbnail,
-  budget: number,
-): Promise<{ inlined: number; omitted: number }> {
-  let used = 0;
-  let inlined = 0;
-  let omitted = 0;
+/** Replace declared image paths with thumbnail `data:` URLs in place, and say
+ *  how many items were fully served before the byte budget ran out (#2924).
+ *
+ *  Running out of budget STOPS the walk rather than skipping the offending
+ *  field and carrying on. That distinction is the whole fix: skipping meant a
+ *  page came back with one arbitrary hole in it — the item whose thumbnail
+ *  happened not to fit, while smaller ones after it still did — which reads as
+ *  a corrupt record rather than as a page that was too heavy. The caller turns
+ *  `fitted` into a SHORT PAGE instead, and the view pages on for the rest.
+ *
+ *  `omitted` survives for the one case a short page cannot express: a field
+ *  that is unresolvable (missing file, unsupported format) rather than merely
+ *  over budget. Those are skipped in place, as before — stopping on them would
+ *  wedge the page at that item forever. */
+async function inlineImages(items: RemoteViewItem[], fields: string[], maxEdge: number, resolve: typeof resolveThumbnail, budget: number): Promise<PageTotals> {
+  const totals: PageTotals & { used: number } = { used: 0, inlined: 0, omitted: 0, served: 0 };
   for (const item of items) {
-    for (const field of fields) {
-      const value = item[field];
-      if (typeof value !== "string" || value.length === 0 || value.startsWith("data:")) continue;
-      const dataUrl = used < budget ? await resolve(value, maxEdge) : null;
-      if (dataUrl && used + dataUrl.length <= budget) {
-        item[field] = dataUrl;
-        used += dataUrl.length;
-        inlined += 1;
-      } else {
-        omitted += 1;
-      }
-    }
+    const resolved = await resolveItemImages({ item, fields, maxEdge, resolve, remaining: budget - totals.used });
+    // An item whose images do not all fit belongs to the NEXT page, so nothing
+    // about it is committed: not its thumbnails, not its counts. The exception
+    // is the FIRST item — dropping that one would return an empty page and the
+    // view would ask for the same offset forever, so it goes out with whatever
+    // fitted (the old placeholder degradation).
+    if (resolved.overflowed && totals.served > 0) break;
+    commitItem(item, resolved, totals);
+    if (resolved.overflowed) break;
   }
-  return { inlined, omitted };
+  return { inlined: totals.inlined, omitted: totals.omitted, served: totals.served };
+}
+
+interface PageTotals {
+  inlined: number;
+  omitted: number;
+  /** Items this page carries — what the caller slices to. */
+  served: number;
+}
+
+/** Write one item's resolved thumbnails and fold its counts into the page's.
+ *
+ *  The write happens HERE, not during the walk, because an item that turns out
+ *  not to fit is sliced away — and without a `fields` projection these are the
+ *  store's own record objects, not copies. */
+function commitItem(item: RemoteViewItem, resolved: ItemImages, totals: PageTotals & { used: number }): void {
+  for (const [field, dataUrl] of resolved.thumbnails) item[field] = dataUrl;
+  totals.used += resolved.bytes;
+  totals.inlined += resolved.thumbnails.length;
+  // Every image this page hands back as a PATH is counted, whatever the reason.
+  // On a forced first item that includes ones that were merely over budget: it
+  // is still a placeholder the author will see, and leaving it uncounted was the
+  // one hole the no-hole guarantee did not cover (Codex on #2934). Deferred
+  // items are not counted because they are not on this page.
+  totals.omitted += resolved.unresolvable + resolved.deferred;
+  // Counted because it is going out, overflowed or not — `served` is "what this
+  // page carries", so the never-empty rule lives HERE and the caller just slices
+  // to it. Splitting the two is how the guard gets lost (Sourcery on #2934).
+  totals.served += 1;
+}
+
+/** Resolve one item's declared image fields against what is left of the budget,
+ *  WITHOUT touching the item. The caller commits or discards the whole result,
+ *  so an item can never go out half-inlined while its counters say otherwise
+ *  (Codex + CodeRabbit on #2934).
+ *
+ *  `deferred` counts the fields left un-inlined once the budget ran out. It
+ *  matters only for a forced first item, which goes out anyway: those fields
+ *  travel as paths, and the caller counts them so nothing reaches the view as a
+ *  placeholder without being reported. */
+interface ItemImages {
+  thumbnails: [string, string][];
+  bytes: number;
+  unresolvable: number;
+  /** Fields left un-inlined once the budget ran out. */
+  deferred: number;
+  overflowed: boolean;
+}
+
+interface ItemImageRequest {
+  item: RemoteViewItem;
+  fields: string[];
+  maxEdge: number;
+  resolve: typeof resolveThumbnail;
+  /** What is left of the page's byte budget. */
+  remaining: number;
+}
+
+async function resolveItemImages({ item, fields, maxEdge, resolve, remaining }: ItemImageRequest): Promise<ItemImages> {
+  const pending = pendingImageFields(item, fields);
+  const thumbnails: [string, string][] = [];
+  let bytes = 0;
+  let unresolvable = 0;
+  for (const [index, [field, path]] of pending.entries()) {
+    const dataUrl = await resolve(path, maxEdge);
+    // Not a budget problem, so a smaller page cannot fix it — ending the page
+    // here would wedge paging at this item forever. Leave the path, keep going.
+    if (dataUrl === null) {
+      unresolvable += 1;
+      continue;
+    }
+    // Over budget. Everything still pending — this field and the ones after it —
+    // travels as a path, which the caller reports if the item is forced out.
+    if (bytes + dataUrl.length > remaining) return { thumbnails, bytes, unresolvable, deferred: pending.length - index, overflowed: true };
+    thumbnails.push([field, dataUrl]);
+    bytes += dataUrl.length;
+  }
+  return { thumbnails, bytes, unresolvable, deferred: 0, overflowed: false };
+}
+
+/** The `(field, path)` pairs on `item` that still want inlining — absent, empty
+ *  and already-inlined `data:` values are not among them.
+ *
+ *  Collected up front so the resolver can count what is left from its own
+ *  position (`pending.length - index`) instead of re-scanning the record with a
+ *  second copy of the same predicate (CodeRabbit on #2934). */
+/** The stored path on `item.field` that still wants inlining, or null when the
+ *  field holds nothing to inline — absent, empty, or an already-inlined `data:`
+ *  URL. Named rather than inlined because it is the rule that decides what an
+ *  "image to fetch" even is. */
+function inlinablePath(item: RemoteViewItem, field: string): string | null {
+  const value = item[field];
+  return typeof value === "string" && value.length > 0 && !value.startsWith("data:") ? value : null;
+}
+
+function pendingImageFields(item: RemoteViewItem, fields: string[]): [string, string][] {
+  const pending: [string, string][] = [];
+  for (const field of fields) {
+    const path = inlinablePath(item, field);
+    if (path !== null) pending.push([field, path]);
+  }
+  return pending;
 }
 
 export const createRemoteViewItems =
   (deps: RemoteViewItemsDeps) =>
   async (collection: LoadedCollection, viewId: string, request: RemoteViewPageRequest): Promise<RemoteViewItemsResult> => {
-    const view = (collection.schema.views ?? []).find((entry) => entry.id === viewId);
-    if (!view) return { kind: "view-not-found", viewId };
-    if (view.target !== "mobile") return { kind: "not-mobile", viewId };
+    const resolved = resolveMobileView(collection, viewId);
+    if (resolved.kind !== "ok") return resolved;
+    const { view } = resolved;
     // Hydrate through the SAME server resolver the desktop `dataUrl` route uses
     // (manageCollection.getItems → enrichItems): ref targets loaded once, derived
     // formulas evaluated with a full ref cache (`ticker.price`, `shares * ticker.price`
     // resolve), toggles projected, embeds resolved. The phone gets plain resolved
     // scalars — no network, no dataUrl — so mobile numbers match desktop exactly.
-    const items = await deps.listItems(collection.dataDir);
-    const derived = (await deps.enrichItems(collection, items)) as RemoteViewItem[];
+    const items = await deps.listRecords(collection);
+    const derived = await deps.enrichItems(collection, items);
     const page = pageFromItems(derived, request, collection.schema.primaryKey);
     // Resolving an `embed` column attaches a whole target record per row, so the
     // base (path-only) page JSON can itself blow the doc budget before a single
@@ -285,11 +409,35 @@ export const createRemoteViewItems =
     // Budget the thumbnails against what's left of the doc after the base JSON,
     // so the serialized page stays under the cap.
     const budget = REMOTE_VIEW_ITEMS_MAX_BYTES - baseBytes;
-    const { inlined, omitted } = await inlineImages(page.items, fields, clampImageMaxEdge(view.imageMaxEdge), deps.resolveThumbnail, Math.max(0, budget));
-    return { kind: "ok", page, inlined, omitted };
+    const { inlined, omitted, served } = await inlineImages(
+      page.items,
+      fields,
+      clampImageMaxEdge(view.imageMaxEdge),
+      deps.resolveThumbnail,
+      Math.max(0, budget),
+    );
+    return { kind: "ok", page: truncateToServed(page, served), inlined, omitted };
   };
 
-export const remoteViewItems = createRemoteViewItems({ listItems, enrichItems, resolveThumbnail });
+/** Cut the page down to the items `inlineImages` served, so the rest travel on
+ *  the NEXT page with their thumbnails intact (#2924).
+ *
+ *  `total` is deliberately untouched: it counts the records behind the view, not
+ *  the ones on this page, and it is what the documented paging idiom stops on
+ *  (`loaded.length >= total` — see `custom-view-remote.md`). `limit` reports what
+ *  was actually returned, so a view advancing by the RESPONSE's limit is also
+ *  correct; the idiom advances by `items.length`, which is correct either way.
+ *
+ *  No never-empty guard here: `served` is already "what this page carries", and
+ *  it is zero only when the page had no items to begin with (an offset past the
+ *  end), where an empty page is the right answer. */
+function truncateToServed(page: RemoteViewPage, served: number): RemoteViewPage {
+  if (served >= page.items.length) return page;
+  const items = page.items.slice(0, served);
+  return { ...page, items, limit: items.length };
+}
+
+export const remoteViewItems = createRemoteViewItems({ listRecords: (collection) => storeFor(collection).list(), enrichItems, resolveThumbnail });
 
 /** Message per non-ok item-page kind — shared by the channel handler (throws)
  *  and the HTTP route (sends with the matching status). */
@@ -307,6 +455,8 @@ export function mutateRemoteViewFailureMessage(result: Exclude<MutateRemoteViewR
   if (result.kind === "not-mobile") return `custom view '${result.viewId}' is not a mobile view — declare target: "mobile" in its views[] entry`;
   if (result.kind === "not-writable")
     return `mobile view '${result.viewId}' is read-only — declare editableFields and/or allowDelete in its views[] entry to allow writes`;
+  if (result.kind === "read-only-collection")
+    return `collection '${slug}' is read-only (backed by an external dataSource) — update the data file itself instead`;
   if (result.kind === "field-not-editable")
     return `field '${result.field}' is not editable from this view — add it to the view's editableFields (the primary key is never editable)`;
   if (result.kind === "delete-not-allowed") return `this view may not delete records — set allowDelete: true in its views[] entry`;

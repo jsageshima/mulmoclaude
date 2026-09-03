@@ -8,6 +8,9 @@
 // The ONE slug pattern — `server/workspace/skills/catalog.ts` imports it
 // for its own sanitiser, so there is no second copy to keep in sync.
 // Bounded character classes, no nested quantifiers; ReDoS-safe.
+import { fieldText } from "./fieldText";
+import type { CollectionItem } from "./schema";
+
 // eslint-disable-next-line security/detect-unsafe-regex -- non-overlapping character classes, no catastrophic backtracking
 export const SAFE_SLUG_PATTERN = /^[a-zA-Z0-9](?:[a-zA-Z0-9_-]*[a-zA-Z0-9])?$/;
 
@@ -38,4 +41,31 @@ export function isSafeSlug(value: string): boolean {
 export function isSafeRecordId(value: string): boolean {
   if (typeof value !== "string" || !SAFE_RECORD_ID_PATTERN.test(value)) return false;
   return !value.includes("..");
+}
+
+const DEFAULT_UNIQUE_ID_ATTEMPTS = 8;
+
+/** Pick an id not already in `existing`, re-rolling `generate()` up to
+ *  `maxAttempts` times before giving up and returning the last candidate.
+ *  Collisions on a wide id space are astronomically unlikely, so a caller's
+ *  own overwrite guard is the final backstop rather than an unbounded loop. */
+export function generateUniqueId(existing: ReadonlySet<string>, generate: () => string, maxAttempts: number = DEFAULT_UNIQUE_ID_ATTEMPTS): string {
+  let candidate = generate();
+  for (let attempt = 0; attempt < maxAttempts && existing.has(candidate); attempt++) {
+    candidate = generate();
+  }
+  return candidate;
+}
+
+/** An id not already used by any loaded record: collects the in-memory primary
+ *  keys and re-rolls `generate()` against them (see {@link generateUniqueId}).
+ *  The pure core of the view's create-form id prefill. */
+export function nextUniqueItemId(
+  items: readonly CollectionItem[],
+  primaryKey: string,
+  generate: () => string,
+  maxAttempts: number = DEFAULT_UNIQUE_ID_ATTEMPTS,
+): string {
+  const existing = new Set(items.map((item) => fieldText(item[primaryKey])));
+  return generateUniqueId(existing, generate, maxAttempts);
 }

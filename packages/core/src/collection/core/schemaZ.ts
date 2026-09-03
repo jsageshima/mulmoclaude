@@ -16,11 +16,55 @@
 // `CollectionSchemaZ`). Runtime imports here point only at `./schema`'s
 // consts, so the module graph stays acyclic: schemaZ → schema.
 
+import { isRecord, isUnknownArray } from "@mulmoclaude/common";
 import { z } from "zod";
-import { isSafeSlug, isSafeRecordId } from "./ids";
+import { isSafeSlug } from "./ids";
 import { isSafeActionTemplatePath, isSafeCustomViewI18nPath, isSafeCustomViewPath } from "./templatePath";
 import { INGEST_KINDS, AGENT_INGEST_KIND, FEED_SCHEDULES } from "./schema";
-import { isSortableField } from "./sortItems";
+import {
+  actionIdsAreUnique,
+  calendarEndFieldIsDateLike,
+  calendarEndFieldRequiresCalendarField,
+  calendarFieldIsDateLike,
+  calendarTimeFieldIsDeclared,
+  calendarTimeFieldIsStringBacked,
+  calendarTimeFieldRequiresCalendarField,
+  collectionActionIdsAreUnique,
+  collectionActionsAreNotMutate,
+  completionFieldIsDeclared,
+  completionFlagReadsOnlyStoredFields,
+  completionPairIsCoherent,
+  currencyFieldRefsNameCodeFields,
+  dataSourceDeclaresNoMutateAction,
+  dataSourceDeclaresNoWriteMachinery,
+  declaresExactlyOneStore,
+  defaultSortFieldIsSortable,
+  displayFieldIsDeclared,
+  embedIdFieldsNameIdBearingFields,
+  fieldDrivenFromFieldCarried,
+  fieldDrivenFromFieldIsEnum,
+  fieldDrivenMapCoversValues,
+  fieldVisibilityGatesNameDeclaredFields,
+  flagCompletionSpawnDeclaresWhen,
+  flagConditionsNameDeclaredFields,
+  googleCalendarMapNamesStoredFields,
+  kanbanFieldIsAnEnum,
+  mutateParamRefsAreDeclared,
+  mutateSetKeysNameStoredFields,
+  notifyWhenFieldIsDeclared,
+  notifyWhenRequiresCompletion,
+  singletonIsAValidRecordId,
+  spawnCarryEntriesAreDeclared,
+  spawnRequiresTriggerField,
+  spawnSuccessorStartsInert,
+  spawnWhenFieldIsDeclared,
+  togglesProjectValidEnums,
+  triggerFieldIsADateField,
+  triggerFieldRequiresCompletion,
+  triggerLeadDaysRequiresTriggerField,
+  viewIdsAreSlugs,
+  viewIdsAreUnique,
+} from "./schemaRules";
 
 // ---------------------------------------------------------------------------
 // Shared predicate shapes
@@ -39,6 +83,41 @@ export const WhenZ = z.object({
   field: z.string().trim().min(1),
   in: z.array(z.string().trim().min(1)).min(1),
 });
+
+// `where` — a richer AND-of-conditions predicate than the single-field
+// `WhenZ` above: typed comparison ops (`eq/ne/in/contains/gt/gte/lt/lte`)
+// evaluated by `./where`'s `matchesWhere`. Consumed by `flag` fields
+// (below) and `dynamicIcon` (further down). Defined here, ahead of the
+// field specs, so `FlagFieldZ` can reference it.
+//
+// A condition's comparison value is either a literal `value` or a
+// `valueFrom` reference to another record's field (e.g. a `_config`
+// singleton's `defaultCity`, resolved at compute time against the source
+// collection's own records — see the server's `dynamicIcon.ts`
+// `recordsById`). Exactly one of the two is required: neither (nothing to
+// compare against) and both (ambiguous which wins) are equally meaningless.
+// `record` omitted → the SAME record being matched (field-to-field compare,
+// e.g. `spent > budget`); set → another record by primaryKey (e.g. `_config`).
+export const ValueRefZ = z.object({
+  record: z.string().trim().min(1).optional(),
+  field: z.string().trim().min(1),
+});
+export const WhereCondZ = z
+  .object({
+    field: z.string().trim().min(1),
+    op: z.enum(["eq", "ne", "in", "gt", "gte", "lt", "lte", "contains"]),
+    value: z.union([z.string(), z.array(z.string())]).optional(),
+    valueFrom: ValueRefZ.optional(),
+  })
+  .refine((cond) => (cond.value !== undefined) !== (cond.valueFrom !== undefined), {
+    message: "a where condition must declare exactly one of `value` (a literal) or `valueFrom` (a reference to another record's field), never both or neither",
+    path: ["value"],
+  })
+  .refine((cond) => cond.value === undefined || (cond.op === "in") === Array.isArray(cond.value), {
+    message: "`in` requires an array `value` (the allowed set); every other op requires a single string `value`",
+    path: ["value"],
+  });
+export const WhereZ = z.array(WhereCondZ);
 
 // ---------------------------------------------------------------------------
 // Field specs — a discriminated union on `type`
@@ -70,7 +149,8 @@ const currencyKeys = {
   currency: z.string().trim().min(1).optional(),
   currencyField: z.string().trim().min(1).optional(),
 };
-const hasCurrencySource = (spec: { currency?: string; currencyField?: string }): boolean => spec.currency !== undefined || spec.currencyField !== undefined;
+const hasCurrencySource = (spec: { currency?: string | undefined; currencyField?: string | undefined }): boolean =>
+  spec.currency !== undefined || spec.currencyField !== undefined;
 const currencyMessage = {
   message:
     "fields that render as money (type 'money', or 'derived' with display 'money') must declare either a literal `currency` (ISO 4217 code, e.g. 'USD', 'JPY') or a `currencyField` naming the record field that holds the code",
@@ -119,11 +199,23 @@ const MoneyFieldZ = z
   .refine(hasCurrencySource, currencyMessage);
 
 /** A closed set of allowed string values. The form renders a `<select>`
- *  populated from `values`; storage is a plain string. */
+ *  populated from `values`; storage is a plain string.
+ *
+ *  `default` pre-fills a NEW record — the Add form starts on it, and a
+ *  `putItems` row in `create` mode that omits the field gets it. Never applied
+ *  on `merge` / `upsert`: those edit a record that already answered this.
+ *
+ *  Membership in `values` is NOT checked here on purpose. This schema is what
+ *  discovery parses on every load, and a rejection there drops the whole
+ *  collection out of the index (`discovery.ts`) — too steep a price for a
+ *  cosmetic key, and the key was silently ignored before #2839, so a stale one
+ *  may already sit in someone's file. `putSchema` refuses a non-member instead,
+ *  where the author is present to read the reason. */
 const EnumFieldZ = z.object({
   type: z.literal("enum"),
   ...fieldBase,
   values: z.array(z.string().trim().min(1)).min(1),
+  default: z.string().trim().min(1).optional(),
 });
 
 // Sub-fields inside a `table.of` map: the regular field types minus `table`
@@ -200,7 +292,7 @@ const EmbedFieldZ = z
     path: ["id"],
   });
 
-/** Display-only REVERSE refs (plan step ② of plans/collection-ontology.md):
+/** Display-only REVERSE refs (plan step ② of plans/done/collection-ontology.md):
  *  a read-only sub-table of the records in collection `from` whose `via`
  *  ref field stores THIS record's primary key. Stores nothing (joins
  *  `COMPUTED_TYPES`); resolution is shared server/client via
@@ -221,6 +313,34 @@ const BacklinksFieldZ = z
   })
   .refine((spec) => isSafeSlug(spec.from), slugMessage("from"));
 
+/** A cross-collection AGGREGATE over a backlink relation (plan step ⑤ of
+ *  plans/done/collection-ontology.md): a computed number — never stored — that
+ *  sums a source column (or counts rows) over the records in `from` whose
+ *  `via` ref points at this record. Same `from`/`via`/`filter` vocabulary
+ *  and reverse-loading machinery as `backlinks`; resolution shared
+ *  server/client via `core/backlinks.ts`'s `rollupValue`. Deliberately a
+ *  STRUCTURED field, not `sumOver(...)` formula syntax — the derived
+ *  evaluator's no-string-literals boundary stays untouched — and
+ *  deliberately just `sum` | `count`. Rollups resolve BEFORE the formula
+ *  pass, so a sibling `derived` formula may read them as identifiers
+ *  (`played = homePlayed + awayPlayed`). Fail-soft: an unresolvable
+ *  `from` renders em-dash; an empty match set is a real 0. */
+const RollupFieldZ = z
+  .object({
+    type: z.literal("rollup"),
+    ...fieldBase,
+    from: z.string().min(1),
+    via: z.string().trim().min(1),
+    op: z.enum(["sum", "count"]),
+    column: z.string().trim().min(1).optional(),
+    filter: WhenZ.optional(),
+  })
+  .refine((spec) => isSafeSlug(spec.from), slugMessage("from"))
+  .refine((spec) => (spec.op === "sum") === (spec.column !== undefined), {
+    message: 'a rollup\'s `column` names the source column to aggregate: required for op "sum", meaningless for op "count"',
+    path: ["column"],
+  });
+
 /** A checkbox that is a pure PROJECTION of an `enum` field — it stores
  *  nothing of its own. Checked when the enum named by `field` equals
  *  `onValue`; toggling writes `onValue` / `offValue` back to that enum
@@ -236,6 +356,34 @@ const ToggleFieldZ = z.object({
   offValue: z.string().trim().min(1),
 });
 
+/** A computed boolean: the record matched against a `where` predicate
+ *  (the same AND-of-conditions shape `dynamicIcon` uses; evaluated by
+ *  `./where`'s `matchesWhere`). Generic state summaries — isDone,
+ *  isPassed, isQualified — become declared fields, so every
+ *  field-driven mechanism (table cells, detail view, completion via
+ *  `completionField`) picks them up without special cases. Never
+ *  stored; computed by `deriveAll` on both server and client in the
+ *  same saturation loop as `derived`, so a flag may read derived /
+ *  rollup values — and other flags (`matchesWhere` stringifies, so
+ *  `eq "true"` composes). Deliberately a STRUCTURED field, not formula
+ *  syntax — the derived evaluator's no-string-literals boundary stays
+ *  untouched (same reasoning as `rollup`). Cross-record
+ *  `valueFrom.record` is rejected here: per-record evaluation has no
+ *  `recordsById`, so it could only ever silently never-match.
+ *  `where` condition fields are validated to exist by a schema-level
+ *  refine below (a field can't see its siblings). */
+const FlagFieldZ = z
+  .object({
+    type: z.literal("flag"),
+    ...fieldBase,
+    where: WhereZ.min(1),
+  })
+  .refine((spec) => spec.where.every((cond) => cond.valueFrom?.record === undefined), {
+    message:
+      "a flag's `where` cannot use `valueFrom.record` (cross-record references are unresolvable in per-record evaluation); use a literal `value` or a same-record `valueFrom` (field-to-field)",
+    path: ["where"],
+  });
+
 export const FieldSpecZ = z.discriminatedUnion("type", [
   ScalarFieldZ,
   RefFieldZ,
@@ -245,30 +393,33 @@ export const FieldSpecZ = z.discriminatedUnion("type", [
   DerivedFieldZ,
   EmbedFieldZ,
   BacklinksFieldZ,
+  RollupFieldZ,
   ToggleFieldZ,
+  FlagFieldZ,
 ]);
 
 // ---------------------------------------------------------------------------
 // Actions & custom views
 // ---------------------------------------------------------------------------
 
-/** A schema-declared record action, rendered as a button in the read-only
- *  detail view. Domain-free: the host validates the shape; the meaning
- *  (which role, which template) is data. Kinds:
+// Keys every action variant carries.
+const actionBase = {
+  id: z.string().trim().min(1),
+  label: z.string().trim().min(1),
+  icon: z.string().trim().min(1).optional(),
+};
+
+/** The LLM-seeded action kinds — same shape, different visibility:
  *  - `"chat"` — start a new VISIBLE chat in `role` with the templated
  *    seed prompt (judgment work: drafting, planning, conversation).
  *  - `"agent"` — dispatch a HIDDEN worker (origin `system`) with the SAME
  *    seed; it edits records via manageCollection and finishes silently
  *    (mechanical enrichment: refresh a price, fetch metadata). Spinner
  *    while running, deduped failure bell on error — see
- *    server/api/routes/collectionAgentActions.ts.
- *  The enum still reserves room for a future `"mutate"` (declarative
- *  host-executed writes) without another schema-shape change. */
-export const ActionSpecZ = z.object({
-  id: z.string().trim().min(1),
-  label: z.string().trim().min(1),
-  icon: z.string().trim().min(1).optional(),
+ *    server/api/routes/collectionAgentActions.ts. */
+const SeededActionZ = z.object({
   kind: z.enum(["chat", "agent"]),
+  ...actionBase,
   role: z.string().trim().min(1),
   template: z
     .string()
@@ -277,6 +428,37 @@ export const ActionSpecZ = z.object({
     .refine(isSafeActionTemplatePath, "must be a safe path under `templates/` (e.g. `templates/invoice.md`; no `..`, no leading `/`, no backslash)"),
   when: WhenZ.optional(),
 });
+
+/** `kind: "mutate"` — a declarative, HOST-executed write; no LLM, no
+ *  tokens (plan step ④ of plans/done/collection-ontology.md). Clicking the
+ *  button (after an optional `params` mini-form) merges `set` into the
+ *  record: values are literals or `$params.<name>` references. `require`
+ *  is the state gate — the standard `when` shape, both the visibility
+ *  rule AND the server-side authorization rule, exactly like `when` on
+ *  the seeded kinds. `params` reuses the table sub-field DSL, and the
+ *  form is validated by the SAME compiled record checks `putItems` uses
+ *  (`recordFieldProblem`), not a third mechanism. Record-level only —
+ *  a collection-level mutate has no record to write (schema refine
+ *  below). Merge semantics make half-states unconstructible THROUGH
+ *  THIS PATH; the raw file stays editable by design (lint, not lock). */
+const MutateActionZ = z
+  .object({
+    kind: z.literal("mutate"),
+    ...actionBase,
+    require: WhenZ.optional(),
+    params: z.record(z.string().trim().min(1), SubFieldSpecZ).optional(),
+    set: z.record(z.string().trim().min(1), z.union([z.string(), z.number(), z.boolean()])),
+  })
+  .refine((spec) => Object.keys(spec.set).length > 0, {
+    message: "a mutate action's `set` must name at least one field to write",
+    path: ["set"],
+  });
+
+/** A schema-declared record action, rendered as a button in the read-only
+ *  detail view. Domain-free: the host validates the shape; the meaning
+ *  (role + template prose, or the declarative `set`) is data. A
+ *  discriminated union on `kind` — each kind declares only its own keys. */
+export const ActionSpecZ = z.discriminatedUnion("kind", [SeededActionZ, MutateActionZ]);
 
 /** A custom (LLM-authored) HTML view registration. Domain-free: the host
  *  validates the shape; the view's behaviour lives in the HTML file. `file`
@@ -291,7 +473,7 @@ export const CustomViewZ = z.object({
   // token/dataUrl contract), so every pre-existing view keeps its behavior.
   // "mobile" ⇒ served to the phone remote via getRemoteView (postMessage
   // contract, @mulmoclaude/core/remote-view) and phone-frame-previewed on
-  // desktop. See plans/feat-remote-custom-view.md.
+  // desktop. See plans/done/feat-remote-custom-view.md.
   target: z.enum(["desktop", "mobile"]).optional(),
   file: z
     .string()
@@ -316,14 +498,14 @@ export const CustomViewZ = z.object({
   // deliberately no "delete" — a view can never do more than the agent's own
   // manageCollection tool.
   capabilities: z.array(z.enum(["read", "write"])).optional(),
-  // Mobile-only write policy (plans/feat-remote-writable-view.md). Default-deny:
+  // Mobile-only write policy (plans/done/feat-remote-writable-view.md). Default-deny:
   // a `target: "mobile"` view may patch ONLY these fields via
   // `__MC_VIEW.updateItem`, and may delete only when `allowDelete` is true. The
   // host re-derives + enforces both on every mutate — never trusting the client.
   // Ignored for desktop views (they use the token-scoped `capabilities` above).
   editableFields: z.array(z.string().trim().min(1)).optional(),
   allowDelete: z.boolean().optional(),
-  // Mobile-only image inlining (plans/feat-remote-view-images.md). A
+  // Mobile-only image inlining (plans/done/feat-remote-view-images.md). A
   // `target: "mobile"` view can't reach the host's localhost, so an `image`-type
   // field's workspace path is unrenderable on the phone; listing it here makes
   // the host inline it as a downscaled `data:` URL thumbnail in getItems pages.
@@ -395,7 +577,7 @@ export const SpawnZ = z.object({
  *  items natively and ignore it — so no kind-specific requirement here. */
 export const DeclarativeIngestZ = z.object({
   kind: z.enum(INGEST_KINDS),
-  url: z.string().url(),
+  url: z.url(),
   schedule: z.enum(FEED_SCHEDULES),
   // Optional UTC hour (0–23) to anchor a `daily` schedule; ignored otherwise.
   atHour: z.number().int().min(0).max(23).optional(),
@@ -424,6 +606,31 @@ export const AgentIngestZ = z.object({
     .refine(isSafeActionTemplatePath, "must be a safe path under `templates/` (e.g. `templates/refresh.md`; no `..`, no leading `/`, no backslash)"),
 });
 
+/** The Google event fields a collection may pull from. `id` is absent on
+ *  purpose — it always lands in the primary field, since upsert-by-event-id
+ *  is what makes the sync idempotent. */
+export const GOOGLE_CALENDAR_SOURCE_FIELDS = ["summary", "start", "end", "htmlLink", "colorId", "status", "description", "location"] as const;
+
+/** Marks a collection as the destination of the LLM-free Google Calendar
+ *  sync (#2095). `map` is collectionField → Google event field, so the user's
+ *  collection keeps whatever field names it already uses. */
+export const GoogleCalendarSyncZ = z.object({
+  /** Calendar to pull from; defaults to the user's primary. */
+  calendarId: z.string().trim().min(1).optional(),
+  // An empty map is silently useless rather than harmless: the sync would run
+  // and write a record per event carrying ONLY the event id, so the user gets
+  // rows with no content. Fail at load instead.
+  map: z.record(z.string().trim().min(1), z.enum(GOOGLE_CALENDAR_SOURCE_FIELDS)).refine((map) => Object.keys(map).length > 0, {
+    message: "map at least one field — a `googleCalendar` sync with an empty map writes records that carry only the event id",
+  }),
+  /** Run the push on the sync schedule too, immediately before each pull, so
+   *  local edits reach Google without anyone pressing a button (#2620).
+   *
+   *  Opt-in and absent by default: a push writes to a calendar other people may
+   *  read, so turning it on is the user's decision, not a default. */
+  autoPush: z.boolean().optional(),
+});
+
 /** `ingest` is a discriminated union on `kind`: the three declarative
  *  retrievers fetch-and-map; `agent` dispatches a hidden worker. Optional on
  *  every schema — skill-backed collections usually omit it; only feeds
@@ -442,39 +649,11 @@ export const IngestZ = z.discriminatedUnion("kind", [DeclarativeIngestZ, AgentIn
 // target schema (that collection may not even be loaded yet); a bad
 // `source.collection`/`orderBy`/condition `field` fails soft at compute
 // time instead (`computeCollectionIcon`), matching this feature's locked
-// design (see plans/feat-dynamic-collection-icons.md "Open questions").
+// design (see plans/done/feat-dynamic-collection-icons.md "Open questions").
 //
-// `where` is a richer AND-of-conditions predicate than the single-field
-// `WhenZ` used elsewhere (fields/actions) — see `./where`.
-//
-// A condition's comparison value is either a literal `value` or a
-// `valueFrom` reference to another record's field (e.g. a `_config`
-// singleton's `defaultCity`, resolved at compute time against the source
-// collection's own records — see the server's `dynamicIcon.ts`
-// `recordsById`). Exactly one of the two is required: neither (nothing to
-// compare against) and both (ambiguous which wins) are equally meaningless.
-// `record` omitted → the SAME record being matched (field-to-field compare,
-// e.g. `spent > budget`); set → another record by primaryKey (e.g. `_config`).
-export const ValueRefZ = z.object({
-  record: z.string().trim().min(1).optional(),
-  field: z.string().trim().min(1),
-});
-export const WhereCondZ = z
-  .object({
-    field: z.string().trim().min(1),
-    op: z.enum(["eq", "ne", "in", "gt", "gte", "lt", "lte", "contains"]),
-    value: z.union([z.string(), z.array(z.string())]).optional(),
-    valueFrom: ValueRefZ.optional(),
-  })
-  .refine((cond) => (cond.value !== undefined) !== (cond.valueFrom !== undefined), {
-    message: "a where condition must declare exactly one of `value` (a literal) or `valueFrom` (a reference to another record's field), never both or neither",
-    path: ["value"],
-  })
-  .refine((cond) => cond.value === undefined || (cond.op === "in") === Array.isArray(cond.value), {
-    message: "`in` requires an array `value` (the allowed set); every other op requires a single string `value`",
-    path: ["value"],
-  });
-export const WhereZ = z.array(WhereCondZ);
+// `where` is the AND-of-conditions predicate defined at the top of this
+// file (`WhereZ`, shared with `flag` fields) — see `./where` for the
+// evaluator.
 export const DynamicIconSourceZ = z.object({
   collection: z.string().trim().min(1),
   from: z.enum(["latest", "first", "when"]).optional(),
@@ -492,263 +671,249 @@ export const DynamicIconSpecZ = z.object({
 });
 
 // ---------------------------------------------------------------------------
-// Schema-level cross-field refine helpers
+// dataSource (external read-only data file)
 // ---------------------------------------------------------------------------
 
-// The calendar anchor/end fields accept either a date-only or a datetime
-// field (the latter carries the clock for the day view).
-const isDateLike = (type: string | undefined): boolean => type === "date" || type === "datetime";
+/** External-data collection: the records ARE the rows of a user-supplied
+ *  data file (v1: CSV), queried through DuckDB — never copied into
+ *  `<dataDir>/<id>.json` files. Declaring `dataSource` makes the collection
+ *  **read-only** in every UI/tool write path; updates happen by replacing /
+ *  editing the file itself (file-watch republishes the views). `path` is
+ *  workspace-relative and containment-checked exactly like `dataPath`. The
+ *  row-id column is the schema's existing `primaryKey` — there is
+ *  deliberately no second key concept here.
+ *  See plans/done/feat-collection-csv-duckdb-source.md. */
+export const DataSourceZ = z.object({
+  type: z.literal("csv"),
+  path: z.string().min(1),
+});
 
-// `calendarTimeField` parses a free-form time string, so it must name a
-// string-backed field — a number/enum/date column has no time-range text.
-const isTimeStringField = (type: string | undefined): boolean => type === "string" || type === "text";
+// ---------------------------------------------------------------------------
+// storage (alternative writable record backend)
+// ---------------------------------------------------------------------------
 
-// Field types that can hold a currency code string. A `currencyField`
-// pointer must resolve to one of these — pointing at a number / boolean
-// / table would never yield a usable ISO code.
-const CODE_FIELD_TYPES = new Set(["string", "text", "enum"]);
-
-interface FieldLike {
-  type: string;
-  currencyField?: string;
-  of?: Record<string, { type: string; currencyField?: string }>;
-}
-
-// Every `currencyField` declared anywhere in the schema — top-level
-// fields and a table's `of` sub-fields. Sub-field money cells resolve
-// currency against the TOP-LEVEL record (rows carry no currency), so
-// their pointers are validated against the top-level field set too.
-function collectCurrencyFieldRefs(fields: Record<string, FieldLike>): string[] {
-  const refs: string[] = [];
-  for (const field of Object.values(fields)) {
-    if (typeof field.currencyField === "string" && field.currencyField.length > 0) refs.push(field.currencyField);
-    if (field.of) {
-      for (const sub of Object.values(field.of)) {
-        if (typeof sub.currencyField === "string" && sub.currencyField.length > 0) refs.push(sub.currencyField);
-      }
-    }
-  }
-  return refs;
-}
-
-// True iff every `toggle` field is a valid projection: its `field` names a
-// top-level `enum`, and both `onValue` and `offValue` are members of that
-// enum's closed `values` set.
-function everyToggleProjectsValidEnum(
-  fields: Record<string, { type: string; field?: string; onValue?: string; offValue?: string; values?: readonly string[] }>,
-): boolean {
-  for (const spec of Object.values(fields)) {
-    if (spec.type !== "toggle") continue;
-    const target = spec.field === undefined ? undefined : fields[spec.field];
-    if (!target || target.type !== "enum" || target.values === undefined) return false;
-    const allowed = new Set(target.values);
-    if (spec.onValue === undefined || !allowed.has(spec.onValue)) return false;
-    if (spec.offValue === undefined || !allowed.has(spec.offValue)) return false;
-  }
-  return true;
-}
-
-// True iff a `spawn`'s successor will NOT be born already matching its own
-// predicate (and would therefore re-spawn forever). The effective predicate
-// is `spawn.when` when present, else the completion-done pair. The successor's
-// value for the predicate field is `set[field]` if set, else the carried
-// source value (which matched when the spawn fired) if carried, else absent.
-function spawnSuccessorStartsInert(schema: {
-  spawn?: { when?: { field: string; in: readonly string[] }; carry?: readonly string[]; set?: Record<string, unknown> };
-  completionField?: string;
-  completionDoneValues?: readonly string[];
-}): boolean {
-  const { spawn } = schema;
-  if (!spawn) return true;
-  const field = spawn.when?.field ?? schema.completionField;
-  const values = spawn.when?.in ?? schema.completionDoneValues;
-  if (!field || !values) return true; // predicate not evaluable — other refines cover this
-  if (spawn.set && Object.prototype.hasOwnProperty.call(spawn.set, field)) {
-    return !values.includes(String(spawn.set[field])); // `set` wins over `carry`
-  }
-  return !(spawn.carry ?? []).includes(field); // carried ⇒ inherits the matching value
-}
-
-// The slice of a parsed schema the field-driven `spawn.every` refines read.
-interface FieldDrivenSchemaView {
-  fields: Record<string, { type: string; values?: readonly string[] }>;
-  spawn?: {
-    every?: z.infer<typeof EveryZ>;
-    carry?: readonly string[];
-    set?: Record<string, unknown>;
-  };
-}
-
-// Resolve the field-driven arm of `spawn.every`, or null when spawn is absent
-// or its `every` is the literal arm. Lets each refine below short-circuit
-// (return valid) without re-checking the discriminant. The `"fromField" in`
-// check mirrors `./schema`'s `isFieldDrivenEvery` guard (kept inline here so
-// this module's runtime imports stay limited to `./schema`'s consts).
-function fieldDrivenSpawnEvery(schema: FieldDrivenSchemaView): z.infer<typeof EveryFieldDrivenZ> | null {
-  const every = schema.spawn?.every;
-  if (!every || !("fromField" in every)) return null;
-  return every;
-}
-
-// §4.1 — `fromField` must name a real top-level `enum` field. The `map` keys
-// are only meaningful against a closed value set, and the field renders as a
-// form `<select>`; a non-enum target has no finite values to validate against.
-function fieldDrivenFromFieldIsEnum(schema: FieldDrivenSchemaView): boolean {
-  const driven = fieldDrivenSpawnEvery(schema);
-  if (!driven) return true;
-  return schema.fields[driven.fromField]?.type === "enum";
-}
-
-// §4.2 — `map` keys must EXACTLY cover the enum's `values` (no missing keys —
-// a record could pick an unmapped frequency and silently stall; no extra keys
-// — a stale map outliving an enum edit). Mirrors `everyToggleProjectsValidEnum`'s
-// "author values ⊆ enum's closed set" shape, tightened to set equality.
-function fieldDrivenMapCoversValues(schema: FieldDrivenSchemaView): boolean {
-  const driven = fieldDrivenSpawnEvery(schema);
-  if (!driven) return true;
-  const target = schema.fields[driven.fromField];
-  if (!target || target.type !== "enum" || target.values === undefined) return true; // §4.1 reports the type error
-  const values = new Set(target.values);
-  const keys = Object.keys(driven.map);
-  return keys.length === values.size && keys.every((key) => values.has(key));
-}
-
-// §4.5 — `fromField` must reach the successor (via `carry` or `set`); otherwise
-// the successor loses its frequency and the NEXT spawn along the chain can't
-// resolve an interval, silently halting the recurrence. Hard error, not a warn
-// (see plan §6) — authoring a field-driven spawn without propagating its driver
-// is almost always a mistake.
-//
-// `set` writes a FIXED value, so it must itself be a key of `map` (else the
-// successor is born with an unresolvable driver and `resolveEvery` skips it —
-// the exact silent-halt §4.5 exists to prevent). `carry` copies the source's
-// own value, which — for a record that matched the spawn — is one of the
-// enum's values, all of which `map` covers by §4.2; so a carried driver is
-// always resolvable and needs no value check here.
-function fieldDrivenFromFieldCarried(schema: FieldDrivenSchemaView): boolean {
-  const driven = fieldDrivenSpawnEvery(schema);
-  if (!driven) return true;
-  const { carry, set } = schema.spawn ?? {};
-  if (set && Object.prototype.hasOwnProperty.call(set, driven.fromField)) {
-    const raw = set[driven.fromField];
-    if (raw === undefined || raw === null || raw === "") return false;
-    return Object.prototype.hasOwnProperty.call(driven.map, String(raw));
-  }
-  return (carry ?? []).includes(driven.fromField);
-}
+/** Alternative WRITABLE storage backend for a collection's records —
+ *  unlike `dataSource` (external read-only file), a `storage` collection
+ *  behaves like a normal writable collection; only where the rows live
+ *  changes. The store factory registry (`server/store.ts`) picks the
+ *  implementation by `type` (plans/done/refactor-storage-virtualization.md).
+ *
+ *  A discriminated union rather than one shape with optional keys, because
+ *  only the sqlite variant is a workspace FILE: its `path` is
+ *  workspace-relative and containment-checked exactly like `dataPath`, while
+ *  the firestore variant has no path to check — its records are not on this
+ *  machine at all. Optional keys would let each arm accept the other's, and
+ *  the compiler would stop being the thing that tells you which. */
+export const StorageZ = z.discriminatedUnion("type", [
+  /** Records in a single SQLite database file (`node:sqlite`, one JSON
+   *  record per row keyed by the primaryKey). */
+  z.object({
+    type: z.literal("sqlite"),
+    path: z.string().min(1),
+  }),
+  /** Records as Firestore documents of a SHARED collection, at
+   *  `apps/{aid}/collections/{cid}/items/{id}`.
+   *
+   *  This variant declares NO location, and that is the whole shape of it:
+   *  `aid` comes from the repository's `app.json` (it is one per app, not one
+   *  per collection — four collections share one member roster), and `cid` is
+   *  always this collection's slug. There is nothing left for a schema to say.
+   *
+   *  `.strict()` (the same reason the `spawn` arms use it): stripping an
+   *  unknown key silently would confirm a wrong mental model — an author who
+   *  writes `path` believes their records land there, and an author who writes
+   *  `cid` believes the collection can be named something other than its slug.
+   *  Only this new arm is strict; the sqlite arm stays permissive so an
+   *  existing schema carrying a stray key doesn't start failing. */
+  z
+    .object({
+      type: z.literal("firestore"),
+    })
+    .strict(),
+]);
 
 // ---------------------------------------------------------------------------
 // The whole schema
 // ---------------------------------------------------------------------------
 
-export const CollectionSchemaZ = z
-  .object({
-    title: z.string().min(1),
-    icon: z.string().min(1),
-    dataPath: z.string().min(1),
-    primaryKey: z.string().min(1),
-    // When set, the collection holds at most one record whose primary
-    // key is this exact value (e.g. `me` for the business profile).
-    // The host fixes the create form's primary key to it and hides the
-    // Add button once the record exists.
-    singleton: z.string().trim().min(1).optional(),
-    fields: z.record(z.string(), FieldSpecZ),
-    actions: z.array(ActionSpecZ).optional(),
-    // Collection-level actions (header buttons). Same shape as `actions`;
-    // the `when` predicate is ignored (no record context). The seed
-    // prompt injects a progress summary of all records instead.
-    collectionActions: z.array(ActionSpecZ).optional(),
-    // Completion-tracking pair: when both are set, item-create fires a
-    // notification that clears once `completionField` transitions into
-    // `completionDoneValues`. The two are bound together — declaring
-    // one without the other is a misconfiguration the cross-field
-    // refine below rejects.
-    completionField: z.string().trim().min(1).optional(),
-    completionDoneValues: z.array(z.string().trim().min(1)).min(1).optional(),
-    // Optional human-readable label for the completion notification's
-    // title — names the field whose value reads better than the opaque
-    // primaryKey (e.g. a `name` field). Falls back to the primaryKey
-    // value at render time when unset or empty.
-    displayField: z.string().trim().min(1).optional(),
-    // Time gate: names a `date` field that delays the completion bell
-    // until the clock reaches it. Requires the completion pair (the bell
-    // still clears via the done value). Validated to name a real `date`
-    // field by refines below.
-    triggerField: z.string().trim().min(1).optional(),
-    // Lead time in whole days — fire the bell this many days before
-    // `triggerField`. Non-negative; requires `triggerField` (refine below).
-    triggerLeadDays: z.number().int().min(0).optional(),
-    // Host-driven recurrence; requires `triggerField`. See SpawnZ.
-    spawn: SpawnZ.optional(),
-    // Calendar view anchor: names a `date` field whose value places each
-    // record on a month grid. Validated to name a real `date` field by a
-    // refine below. Optional — the toggle auto-derives from any `date`
-    // field when this is unset.
-    calendarField: z.string().trim().min(1).optional(),
-    // Multi-day span end: a second `date` field the calendar record spans
-    // to. Requires `calendarField`; validated to name a real `date` field.
-    calendarEndField: z.string().trim().min(1).optional(),
-    // Day (time-allocation) view time source: names a string field holding a
-    // free-form time or time-range (e.g. "14:00-17:00", "17:00-", "16:30").
-    // Consulted only when the date fields are date-only. Requires
-    // `calendarField`; validated to name a real field by a refine below.
-    calendarTimeField: z.string().trim().min(1).optional(),
-    // Kanban board group: names an `enum` field whose value buckets each
-    // record into a column. Validated to name a real `enum` field by a
-    // refine below. Optional — the toggle auto-derives from any `enum`
-    // field when this is unset.
-    kanbanField: z.string().trim().min(1).optional(),
-    // Custom (LLM-authored) HTML views. Each renders in a sandboxed iframe
-    // over the records. Optional, so every existing schema validates
-    // unchanged. Ids validated to be valid + unique slugs by refines below.
-    views: z.array(CustomViewZ).optional(),
-    // Completion-bell gate: only notify for records matching this predicate
-    // (e.g. high-priority todos). Reuses the `when` shape; requires
-    // `completionField`; field validated to exist by refines below.
-    notifyWhen: WhenZ.optional(),
-    // Declarative retrieval config. Present only on Feeds (collections in
-    // the `<workspace>/feeds/` registry). Optional, so every existing
-    // skill schema validates unchanged.
-    ingest: IngestZ.optional(),
-    // Data-driven launcher-icon override. Optional, so every existing
-    // schema validates unchanged; `source` is required within it.
-    dynamicIcon: DynamicIconSpecZ.optional(),
-    // Default column sort for the table view, applied only when the user has
-    // no stored (localStorage) sort of their own for this collection. `field`
-    // must name a top-level SORTABLE field (not markdown / table / image /
-    // file / embed) — validated by a refine below. Absent ⇒ source order. Any
-    // sort the user sets in-view overrides it and persists per browser.
-    defaultSort: z.object({ field: z.string().trim().min(1), direction: z.enum(["asc", "desc"]) }).optional(),
+/** The schema's SHAPE, before any cross-field rule runs. Named so the rules in
+ *  `./schemaRules` can type their argument against it — they receive whatever
+ *  this parses to, and nothing narrower. */
+const CollectionObjectZ = z.object({
+  title: z.string().min(1),
+  icon: z.string().min(1),
+  // Exactly one of `dataPath` (native JSON-file records), `dataSource`
+  // (external read-only data file), or `storage` (alternative writable
+  // backend) — enforced by a refine below.
+  dataPath: z.string().min(1).optional(),
+  dataSource: DataSourceZ.optional(),
+  storage: StorageZ.optional(),
+  primaryKey: z.string().min(1),
+  // When set, the collection holds at most one record whose primary
+  // key is this exact value (e.g. `me` for the business profile).
+  // The host fixes the create form's primary key to it and hides the
+  // Add button once the record exists.
+  singleton: z.string().trim().min(1).optional(),
+  fields: z.record(z.string(), FieldSpecZ),
+  actions: z.array(ActionSpecZ).optional(),
+  // Collection-level actions (header buttons). Same shape as `actions`;
+  // the `when` predicate is ignored (no record context). The seed
+  // prompt injects a progress summary of all records instead.
+  collectionActions: z.array(ActionSpecZ).optional(),
+  // Completion-tracking pair: when both are set, item-create fires a
+  // notification that clears once `completionField` transitions into
+  // `completionDoneValues`. The two are bound together — declaring
+  // one without the other is a misconfiguration the cross-field
+  // refine below rejects.
+  completionField: z.string().trim().min(1).optional(),
+  completionDoneValues: z.array(z.string().trim().min(1)).min(1).optional(),
+  // Optional human-readable label for the completion notification's
+  // title — names the field whose value reads better than the opaque
+  // primaryKey (e.g. a `name` field). Falls back to the primaryKey
+  // value at render time when unset or empty.
+  displayField: z.string().trim().min(1).optional(),
+  // Time gate: names a `date` field that delays the completion bell
+  // until the clock reaches it. Requires the completion pair (the bell
+  // still clears via the done value). Validated to name a real `date`
+  // field by refines below.
+  triggerField: z.string().trim().min(1).optional(),
+  // Lead time in whole days — fire the bell this many days before
+  // `triggerField`. Non-negative; requires `triggerField` (refine below).
+  triggerLeadDays: z.number().int().min(0).optional(),
+  // Host-driven recurrence; requires `triggerField`. See SpawnZ.
+  spawn: SpawnZ.optional(),
+  // Calendar view anchor: names a `date` field whose value places each
+  // record on a month grid. Validated to name a real `date` field by a
+  // refine below. Optional — the toggle auto-derives from any `date`
+  // field when this is unset.
+  calendarField: z.string().trim().min(1).optional(),
+  // Multi-day span end: a second `date` field the calendar record spans
+  // to. Requires `calendarField`; validated to name a real `date` field.
+  calendarEndField: z.string().trim().min(1).optional(),
+  // Day (time-allocation) view time source: names a string field holding a
+  // free-form time or time-range (e.g. "14:00-17:00", "17:00-", "16:30").
+  // Consulted only when the date fields are date-only. Requires
+  // `calendarField`; validated to name a real field by a refine below.
+  calendarTimeField: z.string().trim().min(1).optional(),
+  // Kanban board group: names an `enum` field whose value buckets each
+  // record into a column. Validated to name a real `enum` field by a
+  // refine below. Optional — the toggle auto-derives from any `enum`
+  // field when this is unset.
+  kanbanField: z.string().trim().min(1).optional(),
+  // Custom (LLM-authored) HTML views. Each renders in a sandboxed iframe
+  // over the records. Optional, so every existing schema validates
+  // unchanged. Ids validated to be valid + unique slugs by refines below.
+  views: z.array(CustomViewZ).optional(),
+  // Completion-bell gate: only notify for records matching this predicate
+  // (e.g. high-priority todos). Reuses the `when` shape; requires
+  // `completionField`; field validated to exist by refines below.
+  notifyWhen: WhenZ.optional(),
+  // Declarative retrieval config. Present only on Feeds (collections in
+  // the `<workspace>/feeds/` registry). Optional, so every existing
+  // skill schema validates unchanged.
+  ingest: IngestZ.optional(),
+  // Declares this collection as the destination of the LLM-free Google
+  // Calendar sync. Optional, so every existing schema validates unchanged.
+  googleCalendar: GoogleCalendarSyncZ.optional(),
+  // Data-driven launcher-icon override. Optional, so every existing
+  // schema validates unchanged; `source` is required within it.
+  dynamicIcon: DynamicIconSpecZ.optional(),
+  // Default column sort for the table view, applied only when the user has
+  // no stored (localStorage) sort of their own for this collection. `field`
+  // must name a top-level SORTABLE field (not markdown / table / image /
+  // file / embed) — validated by a refine below. Absent ⇒ source order. Any
+  // sort the user sets in-view overrides it and persists per browser.
+  defaultSort: z.object({ field: z.string().trim().min(1), direction: z.enum(["asc", "desc"]) }).optional(),
+});
+
+export type CollectionSchemaInput = z.infer<typeof CollectionObjectZ>;
+
+const BareCollectionSchemaZ = CollectionObjectZ
+  // Exactly one storage declaration: native records need `dataPath`, an
+  // external data file needs `dataSource`, an alternative backend needs
+  // `storage`. Zero (nowhere to read) and several (ambiguous which wins)
+  // are equally meaningless — fail loudly at load instead of picking
+  // silently.
+  .refine(declaresExactlyOneStore, {
+    message:
+      "declare exactly one of `dataPath` (native JSON records), `dataSource` (external read-only data file), or `storage` (alternative writable backend)",
+    path: ["dataPath"],
+  })
+  // NOTE: `storage` collections support the full write machinery
+  // (`spawn` / `completionField` / `triggerField` / `singleton` / `ingest`
+  // / mutate actions) — spawn and the watcher reconcilers go through the
+  // CollectionStore seam. What DRIVES that reconciliation differs by
+  // backend: `sqlite` has a db-file watcher, while `firestore` has no file
+  // to watch and is reconciled on the clock tick instead
+  // (`tickUnwatchedCollections`) until the snapshot listener lands. Either
+  // way the declared behaviour runs — that equivalence is what lets this
+  // refine stay backend-agnostic.
+  // A `dataSource` collection is read-only by definition, so schema-level
+  // write machinery can never fire: `singleton` pins CREATES, `ingest`
+  // REFILLS records, `spawn` WRITES successor records. Rejecting them at
+  // validation kills whole classes of writes before any runtime guard.
+  .refine(dataSourceDeclaresNoWriteMachinery, {
+    message: "a `dataSource` collection is read-only — it cannot declare `singleton`, `ingest`, `spawn`, or `googleCalendar` (all of them write records)",
+    path: ["dataSource"],
+  })
+  // The sync writes each mapped value into a declared field, and puts the
+  // Google event id in the primary field — so a map key that names no field
+  // (or names the primary) would silently drop data or fight the id.
+  .refine(googleCalendarMapNamesStoredFields, {
+    message: "a `googleCalendar` map key must name a declared, non-computed field, and never the primaryKey (that always holds the Google event id)",
+    path: ["googleCalendar"],
+  })
+  // Same rule for declarative host writes: a mutate action writes the
+  // record it's invoked on.
+  .refine(dataSourceDeclaresNoMutateAction, {
+    message: 'a `dataSource` collection is read-only — its actions cannot use `kind: "mutate"` (a host write); use `chat`/`agent` actions instead',
+    path: ["dataSource"],
   })
   // The singleton value becomes a record id (and thus a `<id>.json`
   // filename), so it must satisfy the SAME record-id rule the write path
   // enforces — otherwise the create form would lock the primary key to a
   // value the POST route then rejects as an invalid item id, making the
   // collection impossible to initialize (Codex P1).
-  .refine((schema) => schema.singleton === undefined || isSafeRecordId(schema.singleton), {
+  .refine(singletonIsAValidRecordId, {
     message: "schema `singleton` must be a valid item id (alphanumeric / hyphen / underscore / interior dot, no `..` or path separators)",
     path: ["singleton"],
   })
   // Action ids must be unique so the dispatch route resolves
   // unambiguously.
-  .refine((schema) => schema.actions === undefined || new Set(schema.actions.map((action) => action.id)).size === schema.actions.length, {
+  .refine(actionIdsAreUnique, {
     message: "schema `actions` must have unique `id`s",
     path: ["actions"],
   })
   // Collection-level action ids must likewise be unique.
-  .refine(
-    (schema) => schema.collectionActions === undefined || new Set(schema.collectionActions.map((action) => action.id)).size === schema.collectionActions.length,
-    {
-      message: "schema `collectionActions` must have unique `id`s",
-      path: ["collectionActions"],
-    },
-  )
+  .refine(collectionActionIdsAreUnique, {
+    message: "schema `collectionActions` must have unique `id`s",
+    path: ["collectionActions"],
+  })
+  // A mutate action's `set` writes real STORED fields: a typo'd key
+  // would write a stray value forever, a computed/projected field is
+  // never persisted, and the primaryKey is the filename (renaming is
+  // not a mutation).
+  .refine(mutateSetKeysNameStoredFields, {
+    message: "a mutate action's `set` keys must name declared, non-computed fields (and never the primaryKey)",
+    path: ["actions"],
+  })
+  // Every `$params.<name>` reference in `set` must name a declared
+  // param — an undeclared one would silently no-op the assignment.
+  .refine(mutateParamRefsAreDeclared, {
+    message: "a mutate action's `$params.<name>` references must name keys declared in its `params`",
+    path: ["actions"],
+  })
+  // A collection-level action has no record to write.
+  .refine(collectionActionsAreNotMutate, {
+    message: '`collectionActions` cannot contain `kind: "mutate"` — a collection-level action has no record to write',
+    path: ["collectionActions"],
+  })
   // A `currencyField` pointer must name a real top-level field that
   // holds a code string — a typo (`curreny`) would otherwise pass the
   // per-field check, then silently fall back to the literal / USD at
   // render and mislabel amounts. Checked at the schema level because a
   // field can't see its siblings.
-  .refine((schema) => collectCurrencyFieldRefs(schema.fields).every((name) => CODE_FIELD_TYPES.has(schema.fields[name]?.type ?? "")), {
+  .refine(currencyFieldRefsNameCodeFields, {
     message: "a money field's `currencyField` must name a top-level `string`, `text`, or `enum` field that holds the currency code",
     path: ["fields"],
   })
@@ -757,40 +922,74 @@ export const CollectionSchemaZ = z
   // is meaningless — the host would either never fire (no done values
   // to compare against) or never clear (no field to read). Bound
   // together so the misconfiguration fails loudly at load time.
-  .refine((schema) => (schema.completionField === undefined) === (schema.completionDoneValues === undefined), {
-    message: "schema `completionField` and `completionDoneValues` must be declared together (both set, or both omitted)",
+  // EXCEPTION: when `completionField` names a `flag` field, done ⇔ the
+  // flag's `where` matches, so `completionDoneValues` carries no
+  // information and MUST be omitted (declaring it would invite a
+  // contradictory second source of truth).
+  .refine(completionPairIsCoherent, {
+    message:
+      "schema `completionField` and `completionDoneValues` must be declared together (both set, or both omitted) — unless `completionField` names a `flag` field, in which case `completionDoneValues` must be omitted (done ⇔ the flag matches)",
     path: ["completionField"],
   })
   // `completionField` must name a real top-level field — a typo would
   // silently disable the notification mechanism otherwise.
-  .refine((schema) => schema.completionField === undefined || schema.fields[schema.completionField] !== undefined, {
+  .refine(completionFieldIsDeclared, {
     message: "schema `completionField` must name a top-level field declared in `fields`",
     path: ["completionField"],
   })
   // `displayField`, like `completionField`, must name a real top-level
   // field — a typo would silently fall back to the primaryKey forever.
-  .refine((schema) => schema.displayField === undefined || schema.fields[schema.displayField] !== undefined, {
+  .refine(displayFieldIsDeclared, {
     message: "schema `displayField` must name a top-level field declared in `fields`",
     path: ["displayField"],
   })
   // `defaultSort.field` must name a real top-level field that is actually
   // sortable (markdown / table / image / file / embed render no value, so the
   // table offers them no sort button — defaulting to one would be a no-op).
-  .refine(
-    (schema) =>
-      schema.defaultSort === undefined || (schema.fields[schema.defaultSort.field] !== undefined && isSortableField(schema.fields[schema.defaultSort.field])),
-    {
-      message: "schema `defaultSort.field` must name a top-level sortable field declared in `fields`",
-      path: ["defaultSort"],
-    },
-  )
+  .refine(defaultSortFieldIsSortable, {
+    message: "schema `defaultSort.field` must name a top-level sortable field declared in `fields`",
+    path: ["defaultSort"],
+  })
   // A field's `when.field` gates its visibility against a sibling's
   // value, so it must name a real top-level field — a typo would
   // silently keep the field hidden forever (the gate never matches).
   // Checked at the schema level because a field can't see its siblings.
-  .refine((schema) => Object.values(schema.fields).every((field) => field.when === undefined || schema.fields[field.when.field] !== undefined), {
+  .refine(fieldVisibilityGatesNameDeclaredFields, {
     message: "a field's `when.field` must name a top-level field declared in `fields`",
     path: ["fields"],
+  })
+  // A flag's `where` reads sibling fields (both `cond.field` and a
+  // same-record `valueFrom.field`), so each must name a real top-level
+  // field — a typo would silently pin the flag false forever (`ne`:
+  // true forever). Checked at the schema level because a field can't
+  // see its siblings.
+  .refine(flagConditionsNameDeclaredFields, {
+    message: "a flag field's `where` conditions must name top-level fields declared in `fields` (both `field` and a same-record `valueFrom.field`)",
+    path: ["fields"],
+  })
+  // A flag named by `completionField` is evaluated against the RAW
+  // record — the reconciler (and spawn's fallback) read items straight
+  // off disk, BEFORE any `deriveAll` enrichment — so its `where` may
+  // only reference STORED fields. A condition over a computed sibling
+  // (derived/rollup/toggle/flag/embed/backlinks) would see an absent
+  // key: `ne` matches vacuously, every other op reads false, and the
+  // bell would clear wrongly / never. General (non-completion) flags
+  // keep the full vocabulary — the UI evaluates them post-enrichment.
+  .refine(completionFlagReadsOnlyStoredFields, {
+    message:
+      "a `flag` named by `completionField` may only reference STORED fields in its `where` — completion is evaluated against the raw record (before deriveAll), where computed values (derived/rollup/toggle/flag/embed/backlinks) are absent",
+    path: ["completionField"],
+  })
+  // The spawn-inert guard (`spawnSuccessorStartsInert`) statically
+  // checks that a successor is not born already matching the spawn
+  // predicate; it cannot see through a flag's `where` (the predicate
+  // would need full record evaluation against `set`/`carry`). So a
+  // schema whose completion is flag-form may only spawn with an
+  // explicit `spawn.when` — which the guard CAN check.
+  .refine(flagCompletionSpawnDeclaresWhen, {
+    message:
+      "a schema whose `completionField` names a `flag` field must declare an explicit `spawn.when` (the spawn-inert check cannot statically evaluate a flag's `where`)",
+    path: ["spawn"],
   })
   // An `embed`'s `idField` resolves the target record id from a sibling's
   // value, so it must name a real top-level field — and one whose stored
@@ -801,50 +1000,42 @@ export const CollectionSchemaZ = z
   // makes the misconfiguration fail at schema load, not silently at
   // render. `idField` is ignored on non-`embed` fields, so only check
   // there. Schema-level because a field can't see its siblings.
-  .refine(
-    (schema) =>
-      Object.values(schema.fields).every((field) => {
-        if (field.type !== "embed" || field.idField === undefined) return true;
-        const target = schema.fields[field.idField];
-        return target !== undefined && (target.type === "ref" || target.type === "string");
-      }),
-    {
-      message: "an embed field's `idField` must name a top-level `ref` or `string` field declared in `fields`",
-      path: ["fields"],
-    },
-  )
+  .refine(embedIdFieldsNameIdBearingFields, {
+    message: "an embed field's `idField` must name a top-level `ref` or `string` field declared in `fields`",
+    path: ["fields"],
+  })
   // `triggerField` requires the completion pair: the time gate only
   // suppresses the *completion* bell until the date, and the bell still
   // clears via `completionDoneValues`. Without completion there is no
   // bell to gate (or clear), so the declaration is meaningless.
-  .refine((schema) => schema.triggerField === undefined || schema.completionField !== undefined, {
+  .refine(triggerFieldRequiresCompletion, {
     message: "schema `triggerField` requires `completionField` / `completionDoneValues` (the gated bell still clears via the done value)",
     path: ["triggerField"],
   })
   // `triggerField` must name a real `date` field — the gate parses its
   // value as `YYYY-MM-DD`; any other type can't be compared to the clock.
-  .refine((schema) => schema.triggerField === undefined || schema.fields[schema.triggerField]?.type === "date", {
+  .refine(triggerFieldIsADateField, {
     message: "schema `triggerField` must name a top-level `date` field declared in `fields`",
     path: ["triggerField"],
   })
   // `triggerLeadDays` only means something relative to a trigger date.
-  .refine((schema) => schema.triggerLeadDays === undefined || schema.triggerField !== undefined, {
+  .refine(triggerLeadDaysRequiresTriggerField, {
     message: "schema `triggerLeadDays` requires `triggerField` (it shifts when that field's bell fires)",
     path: ["triggerLeadDays"],
   })
   // `spawn` advances `triggerField` to compute the successor's trigger
   // date, so the schema must declare one.
-  .refine((schema) => schema.spawn === undefined || schema.triggerField !== undefined, {
+  .refine(spawnRequiresTriggerField, {
     message: "schema `spawn` requires `triggerField` (the successor's trigger date is `triggerField` advanced by `spawn.every`)",
     path: ["spawn"],
   })
   // `spawn.when.field` and every `spawn.carry` entry must name real
   // top-level fields — a typo would silently never match / never copy.
-  .refine((schema) => schema.spawn?.when === undefined || schema.fields[schema.spawn.when.field] !== undefined, {
+  .refine(spawnWhenFieldIsDeclared, {
     message: "schema `spawn.when.field` must name a top-level field declared in `fields`",
     path: ["spawn"],
   })
-  .refine((schema) => (schema.spawn?.carry ?? []).every((name) => schema.fields[name] !== undefined), {
+  .refine(spawnCarryEntriesAreDeclared, {
     message: "every `spawn.carry` entry must name a top-level field declared in `fields`",
     path: ["spawn"],
   })
@@ -856,7 +1047,7 @@ export const CollectionSchemaZ = z
   // carried source value (which matched, by definition, when the spawn
   // fired) if carried, else absent (safe). Reject the first two when they
   // land on a matching value.
-  .refine((schema) => spawnSuccessorStartsInert(schema), {
+  .refine(spawnSuccessorStartsInert, {
     message:
       "`spawn` must leave the successor in a non-matching state (e.g. `set` the status to a pending value); seeding the predicate field to a matching value via `set`/`carry` would respawn forever",
     path: ["spawn"],
@@ -864,21 +1055,21 @@ export const CollectionSchemaZ = z
   // Field-driven `spawn.every` (§4.1): `fromField` must name a top-level
   // `enum` — the only field type with a closed, finite value set to drive
   // the `map` and the form `<select>`.
-  .refine((schema) => fieldDrivenFromFieldIsEnum(schema), {
+  .refine(fieldDrivenFromFieldIsEnum, {
     message: "`spawn.every.fromField` must name a top-level `enum` field declared in `fields`",
     path: ["spawn"],
   })
   // Field-driven `spawn.every` (§4.2): the `map` keys must exactly cover the
   // enum's `values` — a missing key would stall a record at that frequency;
   // an extra key signals a map left stale after an enum edit.
-  .refine((schema) => fieldDrivenMapCoversValues(schema), {
+  .refine(fieldDrivenMapCoversValues, {
     message: "`spawn.every.map` keys must exactly cover the `values` of the `enum` named by `fromField` (no missing or extra keys)",
     path: ["spawn"],
   })
   // Field-driven `spawn.every` (§4.5): `fromField` must be carried (or `set`)
   // onto the successor, or the next spawn in the chain can't resolve an
   // interval and the recurrence silently halts.
-  .refine((schema) => fieldDrivenFromFieldCarried(schema), {
+  .refine(fieldDrivenFromFieldCarried, {
     message:
       "`spawn.every.fromField` must appear in `spawn.carry`, or be written by `spawn.set` to a value present in `spawn.every.map`, so the successor keeps a resolvable recurrence interval",
     path: ["spawn"],
@@ -887,43 +1078,43 @@ export const CollectionSchemaZ = z
   // view parses its value to place records on the month grid (a `datetime`
   // anchor also carries the clock for the day view); any other type can't be
   // put on a calendar.
-  .refine((schema) => schema.calendarField === undefined || isDateLike(schema.fields[schema.calendarField]?.type), {
+  .refine(calendarFieldIsDateLike, {
     message: "schema `calendarField` must name a top-level `date` or `datetime` field declared in `fields`",
     path: ["calendarField"],
   })
   // `calendarEndField` marks the end of a multi-day span, so it only means
   // something alongside a start anchor.
-  .refine((schema) => schema.calendarEndField === undefined || schema.calendarField !== undefined, {
+  .refine(calendarEndFieldRequiresCalendarField, {
     message: "schema `calendarEndField` requires `calendarField` (it marks the end of the span that starts at `calendarField`)",
     path: ["calendarEndField"],
   })
   // `calendarEndField` must also name a real `date`/`datetime` field — same parse.
-  .refine((schema) => schema.calendarEndField === undefined || isDateLike(schema.fields[schema.calendarEndField]?.type), {
+  .refine(calendarEndFieldIsDateLike, {
     message: "schema `calendarEndField` must name a top-level `date` or `datetime` field declared in `fields`",
     path: ["calendarEndField"],
   })
   // `calendarTimeField` places records on the day view, so it only means
   // something alongside a start anchor.
-  .refine((schema) => schema.calendarTimeField === undefined || schema.calendarField !== undefined, {
+  .refine(calendarTimeFieldRequiresCalendarField, {
     message: "schema `calendarTimeField` requires `calendarField` (it supplies the time-of-day for the calendar's day view)",
     path: ["calendarTimeField"],
   })
   // `calendarTimeField` must name a real top-level field (a free-form time
   // string the day view parses).
-  .refine((schema) => schema.calendarTimeField === undefined || schema.fields[schema.calendarTimeField] !== undefined, {
+  .refine(calendarTimeFieldIsDeclared, {
     message: "schema `calendarTimeField` must name a top-level field declared in `fields`",
     path: ["calendarTimeField"],
   })
   // …and that field must be string-backed — the day view parses its value as a
   // time string, so a number/enum/date column can't drive it.
-  .refine((schema) => schema.calendarTimeField === undefined || isTimeStringField(schema.fields[schema.calendarTimeField]?.type), {
+  .refine(calendarTimeFieldIsStringBacked, {
     message: "schema `calendarTimeField` must name a top-level `string` or `text` field declared in `fields`",
     path: ["calendarTimeField"],
   })
   // `kanbanField` must name a real `enum` field — the board groups records
   // into one column per declared enum value; any other type has no closed
   // set of columns to group by.
-  .refine((schema) => schema.kanbanField === undefined || schema.fields[schema.kanbanField]?.type === "enum", {
+  .refine(kanbanFieldIsAnEnum, {
     message: "schema `kanbanField` must name a top-level `enum` field declared in `fields`",
     path: ["kanbanField"],
   })
@@ -931,30 +1122,105 @@ export const CollectionSchemaZ = z
   // top-level enum, and `onValue` / `offValue` must be members of that
   // enum's `values` — otherwise toggling would write a value outside the
   // closed set (and never appear "checked").
-  .refine((schema) => everyToggleProjectsValidEnum(schema.fields), {
+  .refine(togglesProjectValidEnums, {
     message: "a `toggle` field's `field` must name a top-level `enum` field, and its `onValue`/`offValue` must be values of that enum",
     path: ["fields"],
   })
   // `notifyWhen` narrows the completion bell, so it only means something with
   // completion tracking, and its `field` must name a real top-level field.
-  .refine((schema) => schema.notifyWhen === undefined || schema.completionField !== undefined, {
+  .refine(notifyWhenRequiresCompletion, {
     message: "schema `notifyWhen` requires `completionField` (it narrows that bell)",
     path: ["notifyWhen"],
   })
-  .refine((schema) => schema.notifyWhen === undefined || schema.fields[schema.notifyWhen.field] !== undefined, {
+  .refine(notifyWhenFieldIsDeclared, {
     message: "schema `notifyWhen.field` must name a top-level field declared in `fields`",
     path: ["notifyWhen"],
   })
   // Every custom view `id` must be a valid slug — it doubles as the
   // view-mode selector key (`custom:<id>`) and the capability-token clamp
   // key, both of which expect a path-safe token.
-  .refine((schema) => schema.views === undefined || schema.views.every((view) => isSafeSlug(view.id)), {
+  .refine(viewIdsAreSlugs, {
     message: "every `views[].id` must be a valid slug (alphanumeric / hyphen / underscore, no path separators)",
     path: ["views"],
   })
   // Custom view ids must be unique so the selector + token clamp resolve
   // unambiguously.
-  .refine((schema) => schema.views === undefined || new Set(schema.views.map((view) => view.id)).size === schema.views.length, {
+  .refine(viewIdsAreUnique, {
     message: "schema `views` must have unique `id`s",
     path: ["views"],
   });
+
+// ---------------------------------------------------------------------------
+// Prototype-sensitive field names — checked on the RAW input
+// ---------------------------------------------------------------------------
+
+// A field name becomes a plain-object key THROUGHOUT the engine — record
+// JSON, edit drafts, enrichment output, view filter state — where a
+// prototype-sensitive name would read (or write) inherited prototype data
+// instead of field data (Codex review on PR #2176: a flag named
+// `__proto__` jams its filter chip). This check must run BEFORE zod
+// parses: zod's record builder silently SKIPS an own `__proto__` input
+// key (pollution safety), so a post-parse refine would never see it and
+// the author's field would just vanish. Hence the `z.preprocess` wrapper
+// below rather than another `.refine`.
+const PROTOTYPE_KEYS = ["__proto__", "constructor", "prototype"] as const;
+
+/** The first own prototype-sensitive key of `value`, or null. */
+function ownPrototypeKey(value: unknown): string | null {
+  if (value === null || typeof value !== "object") return null;
+  for (const key of PROTOTYPE_KEYS) {
+    if (Object.hasOwn(value, key)) return key;
+  }
+  return null;
+}
+
+/** Own enumerable entries of an object (arrays keyed by index), none for
+ *  anything else — the raw input is unvalidated, so `fields` may be junk. */
+function ownEntries(value: unknown): [string, unknown][] {
+  if (isUnknownArray(value)) return value.map((entry, index): [string, unknown] => [String(index), entry]);
+  return isRecord(value) ? Object.entries(value) : [];
+}
+
+/** The name-defining sub-record a raw field spec (`of`) or action (`params`)
+ *  carries, or undefined when the holder isn't an object at all. */
+function nameDefiningSubRecord(holder: unknown, key: "of" | "params"): unknown {
+  return isRecord(holder) ? holder[key] : undefined;
+}
+
+/** Dotted path of the first prototype-sensitive `params` name across both
+ *  action lists, or null. */
+function prototypeActionParamPath(input: Record<string, unknown>): string | null {
+  for (const [listName, list] of [
+    ["actions", input.actions],
+    ["collectionActions", input.collectionActions],
+  ] as const) {
+    for (const action of isUnknownArray(list) ? list : []) {
+      const badParam = ownPrototypeKey(nameDefiningSubRecord(action, "params"));
+      if (badParam !== null) return `${listName}.params.${badParam}`;
+    }
+  }
+  return null;
+}
+
+/** Dotted path of the first prototype-sensitive field name in the raw
+ *  schema input — top-level `fields`, each table field's `of`, and each
+ *  action's `params` (the three records that DEFINE names) — or null. */
+function prototypeFieldKeyPath(input: unknown): string | null {
+  if (!isRecord(input)) return null;
+  const bad = ownPrototypeKey(input.fields);
+  if (bad !== null) return `fields.${bad}`;
+  for (const [key, spec] of ownEntries(input.fields)) {
+    const badSub = ownPrototypeKey(nameDefiningSubRecord(spec, "of"));
+    if (badSub !== null) return `fields.${key}.of.${badSub}`;
+  }
+  return prototypeActionParamPath(input);
+}
+
+export const CollectionSchemaZ = z.preprocess((input, ctx) => {
+  const bad = prototypeFieldKeyPath(input);
+  if (bad !== null) {
+    ctx.addIssue({ code: "custom", message: `'${bad}': field names must not be prototype-sensitive keys (\`__proto__\`, \`constructor\`, \`prototype\`)` });
+    return z.NEVER;
+  }
+  return input;
+}, BareCollectionSchemaZ);

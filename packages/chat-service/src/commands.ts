@@ -5,7 +5,7 @@
 // reset arrive via the factory so this file has zero imports from
 // the host app — only sibling module types.
 
-import type { BridgeSkillSummary, Role, SessionSummary } from "./types.js";
+import type { BridgeSkillSummary, GetSessionHistoryFn, ListSessionsFn, Role, SessionSummary } from "./types.js";
 import type { ChatStateStore, TransportChatState } from "./chat-state.js";
 
 // ── Types ────────────────────────────────────────────────────
@@ -80,20 +80,14 @@ export function createCommandHandler(opts: {
   getRole: (roleId: string) => Role;
   resetChatState: ChatStateStore["resetChatState"];
   connectSession: ChatStateStore["connectSession"];
-  listSessions?: (opts: { limit: number; offset: number }) => Promise<{ sessions: SessionSummary[]; total: number }>;
-  getSessionHistory?: (
-    sessionId: string,
-    opts: { limit: number; offset: number },
-  ) => Promise<{
-    messages: Array<{ source: string; text: string }>;
-    total: number;
-  }>;
+  listSessions?: ListSessionsFn | undefined;
+  getSessionHistory?: GetSessionHistoryFn | undefined;
   /** Lists the skills the bridge command handler should expose.
    *  Drives both the slash-command allowlist (only matching names
    *  are forwarded to the agent) and the "Skills:" section in the
    *  `/help` reply. When omitted, every unknown slash is rejected
    *  and `/help` shows only the built-in commands. */
-  listRegisteredSkills?: () => Promise<BridgeSkillSummary[]>;
+  listRegisteredSkills?: (() => Promise<BridgeSkillSummary[]>) | undefined;
 }): CommandHandler {
   const { loadAllRoles, getRole, resetChatState, connectSession, listSessions, getSessionHistory, listRegisteredSkills } = opts;
 
@@ -337,7 +331,8 @@ export function createCommandHandler(opts: {
       return { reply: `Unknown command: ${text}\n\n${buildHelpText(skills)}` };
     }
 
-    const [command, ...args] = text.split(/\s+/);
+    // `split` always yields at least one element, so the default is unreachable.
+    const [command = "", ...args] = text.split(/\s+/);
 
     switch (command) {
       case "/reset":

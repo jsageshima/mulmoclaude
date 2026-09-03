@@ -18,16 +18,34 @@ import {
 } from "../../utils/files/session-io.js";
 import { getRole } from "../../workspace/roles.js";
 import { runAgent } from "../../agent/index.js";
-import { prependJournalPointer } from "../../agent/prompt.js";
+import { INJECTED_TEXT } from "../../agent/stream.js";
 import { notifyTaskFinished } from "../../agent/webPush.js";
-import { buildTranscriptPreamble, isStaleSessionError } from "../../agent/resumeFailover.js";
-import { isMcpBrokerNotReadyError } from "../../agent/mcpBrokerFailover.js";
-import { ONE_SECOND_MS } from "../../utils/time.js";
+import { buildTranscriptPreamble } from "../../agent/resumeFailover.js";
+import {
+  abortableSleep,
+  awaitBrokerReady,
+  BROKER_READY_DECISION_WINDOW_MS,
+  BROKER_RECONNECT_WAIT_MS,
+  detectRecovery,
+  judgeBrokerReplay,
+  type RecoveryKind,
+  type RetryBudgets,
+} from "../../agent/retryPolicy.js";
+import { getBrokerReady, getCurrentBrokerSpawn } from "../../agent/brokerReadiness.js";
+import {
+  recordPushReply,
+  splitSkillAndReply,
+  updatePendingSkillOnToolCall,
+  updatePendingSkillOnToolCallResult,
+  type PendingSkill,
+} from "../../agent/skillEvents.js";
+import { decorateMessageForCli, sanitiseOriginalFilename, type AttachedFile } from "../../agent/messageDecorate.js";
 import { getOrCreateSession, beginRun, endRun, cancelRun, pushSessionEvent, pushToolResult, getActiveSessionIds } from "../../events/session-store/index.js";
 import { workspacePath } from "../../workspace/workspace.js";
 import { discoverSkills } from "../../workspace/skills/discovery.js";
 import type { Skill } from "../../workspace/skills/types.js";
-import { isRecord } from "../../utils/types.js";
+import { isNonEmptyString } from "../../utils/types.js";
+import { findLastSessionEntry } from "../../utils/sessionJsonl.js";
 import { maybeRunJournal } from "../../workspace/journal/index.js";
 import { maybeIndexSession } from "../../workspace/chat-index/index.js";
 import { maybeAppendWikiBacklinks } from "../../workspace/wiki-backlinks/index.js";
@@ -56,6 +74,7 @@ import {
 // import { publishNotification } from "../../events/notifications.js";
 import { env } from "../../system/env.js";
 import type { Attachment } from "@mulmobridge/protocol";
+import type { StartChatParams as ChatServiceStartChatParams } from "@mulmobridge/chat-service";
 import { isImagePath, loadImageBase64 } from "../../utils/files/image-store.js";
 import { isAttachmentPath, loadAttachmentBase64, inferMimeFromExtension, saveAttachment } from "../../utils/files/attachment-store.js";
 
@@ -67,6 +86,9 @@ const PORT = env.port;
 // line like `mcp__deepwiki__read_wiki_contents` grep-able in logs
 // alongside its args shape, not to record the full input.
 const TOOL_ARGS_LOG_PREVIEW_MAX = 200;
+// Enough of an unexpected injection to recognise its shape in a log line
+// without dumping a whole SKILL.md-sized body into it.
+const INJECTED_TEXT_LOG_PREVIEW_MAX = 80;
 function previewJson(value: unknown): string {
   let serialised: string;
   try {
@@ -109,38 +131,11 @@ router.post(API_ROUTES.agent.cancel, (req: Request<object, unknown, CancelBody>,
 // Shared entry point for starting an agent chat. Called by both the
 // POST /api/agent route and server-side callers (e.g. debug tasks).
 
-export interface StartChatParams {
-  message: string;
-  roleId: string;
-  chatSessionId: string;
-  /** Bridge-only legacy carrier for "the user picked this image".
-   *  No in-tree bridge sets it today; it remains on the type so
-   *  external bridge clients that populate it from older protocol
-   *  versions continue to work. Only workspace paths
-   *  (`data/attachments/...` or `artifacts/images/...`) are accepted
-   *  — `data:` URLs are no longer supported and are dropped with a
-   *  warn. Bridges that need to ship raw bytes should use the
-   *  modern `attachments[]` field with `{ mimeType, data }` entries;
-   *  those get persisted to `data/attachments/YYYY/MM/` server-side
-   *  and rewritten as path-bearing attachments. The Vue UI never
-   *  sets this — paste/drop and sidebar picks ride on
-   *  `attachments[]` as path-only entries directly. */
-  selectedImageData?: string;
-  attachments?: Attachment[];
-  /** Where this session originates (#486). Accepts string for
-   *  cross-package compatibility (chat-service passes string). */
-  origin?: string;
+export interface StartChatParams extends ChatServiceStartChatParams {
   /** IANA timezone the user's browser resolved (e.g. "Asia/Tokyo").
    *  Validated server-side before it reaches the system prompt — an
    *  invalid or missing value falls back to server-local time. */
-  userTimezone?: string;
-  /** Flat primitive bag forwarded from the bridge handshake, string
-   *  / number / boolean values only (see plans/feat-bridge-options-
-   *  passthrough.md). The session-level `defaultRole` override is
-   *  already applied upstream in chat-service; MulmoClaude doesn't
-   *  read any other keys today. Accepted here so the typing matches
-   *  `StartChatFn` exported by chat-service. */
-  bridgeOptions?: Readonly<Record<string, string | number | boolean>>;
+  userTimezone?: string | undefined;
 }
 
 export type StartChatResult = { kind: "started"; chatSessionId: string } | { kind: "error"; error: string; status?: number };
@@ -165,8 +160,8 @@ export async function spawnSystemWorker(args: {
   /** Path-bearing attachments to hand the spawned chat (e.g. files the mobile
    *  remote attached, ingested into the workspace). Forwarded to `startChat`,
    *  which loads their bytes for the model like any other attachment. */
-  attachments?: Attachment[];
-  onComplete?: CompletionHook;
+  attachments?: Attachment[] | undefined;
+  onComplete?: CompletionHook | undefined;
 }): Promise<SpawnSystemWorkerResult> {
   const chatId = randomUUID();
   const origin: SessionOrigin = args.hidden ? SESSION_ORIGINS.system : SESSION_ORIGINS.skill;
@@ -262,11 +257,11 @@ export async function startChat(params: StartChatParams): Promise<StartChatResul
   // filesystem I/O failure is logged and converted to a 400 here;
   // beginRun is rolled back so subsequent turns aren't rejected with
   // 409 forever.
-  let attachedPaths: string[];
+  let attachedFiles: AttachedFile[];
   let extras: RequestExtras;
   try {
     const persistedAttachments = await persistInlineBytesAsPaths(normalisedAttachments);
-    attachedPaths = collectAttachedPaths(persistedAttachments);
+    attachedFiles = collectAttachedFiles(persistedAttachments);
     extras = await prepareRequestExtras(persistedAttachments);
   } catch (err) {
     log.warn("agent", "attachment processing failed — rolling back run", { chatSessionId, error: errorMessage(err) });
@@ -275,7 +270,7 @@ export async function startChat(params: StartChatParams): Promise<StartChatResul
     return { kind: "error", error: "Invalid attachments payload", status: 400 };
   }
 
-  const validOrigin = await persistUserTurn(params, { isFirstTurn, attachedPaths });
+  const validOrigin = await persistUserTurn(params, { isFirstTurn, attachedFiles });
   await dispatchAgentRun(params, { extras, resultsFilePath, abortController, validOrigin });
 
   return { kind: "started", chatSessionId };
@@ -287,9 +282,9 @@ export async function startChat(params: StartChatParams): Promise<StartChatResul
 // append the user message to the jsonl, and broadcast it to other
 // tabs viewing this session. Returns the validated origin so the
 // dispatch phase can reuse it.
-async function persistUserTurn(params: StartChatParams, ctx: { isFirstTurn: boolean; attachedPaths: string[] }): Promise<SessionOrigin | undefined> {
+async function persistUserTurn(params: StartChatParams, ctx: { isFirstTurn: boolean; attachedFiles: AttachedFile[] }): Promise<SessionOrigin | undefined> {
   const { message, roleId, chatSessionId } = params;
-  const { isFirstTurn, attachedPaths } = ctx;
+  const { isFirstTurn, attachedFiles } = ctx;
 
   // Now persist the user message so callers (and other tabs) see the
   // turn. Metadata first — it powers the sidebar title cache; the
@@ -309,11 +304,12 @@ async function persistUserTurn(params: StartChatParams, ctx: { isFirstTurn: bool
   // a long conversation.
   await incrementUserQueryCount(chatSessionId);
 
-  // Append user message for this turn
-  await appendSessionLine(
-    chatSessionId,
-    JSON.stringify({ source: "user", type: EVENT_TYPES.text, message, ...(attachedPaths.length > 0 ? { attachments: attachedPaths } : {}) }),
-  );
+  // Append user message for this turn. `attachments` holds objects since
+  // #2308; a session written before that holds bare path strings, which is
+  // why every reader goes through `normalizeAttachments` rather than
+  // indexing the array.
+  const attachmentsField = attachedFiles.length > 0 ? { attachments: attachedFiles } : {};
+  await appendSessionLine(chatSessionId, JSON.stringify({ source: "user", type: EVENT_TYPES.text, message, ...attachmentsField }));
 
   // Broadcast the user message so other tabs viewing this session
   // see the input in real time. Runs AFTER beginRun so a 409 never
@@ -322,16 +318,16 @@ async function persistUserTurn(params: StartChatParams, ctx: { isFirstTurn: bool
     type: EVENT_TYPES.text,
     source: "user",
     message,
-    ...(attachedPaths.length > 0 ? { attachments: attachedPaths } : {}),
+    ...attachmentsField,
   });
 
   return validOrigin;
 }
 
-// Build the LLM-bound message (journal pointer + attached-file
-// markers) and kick off the detached background agent run. The
-// background run itself is fire-and-forget; this awaits only the
-// claudeSessionId read that must precede it.
+// Build the LLM-bound message (see decorateMessageForCli) and kick
+// off the detached background agent run. The background run itself is
+// fire-and-forget; this awaits only the claudeSessionId read that must
+// precede it (its presence decides whether the journal pointer is added).
 async function dispatchAgentRun(
   params: StartChatParams,
   ctx: { extras: RequestExtras; resultsFilePath: string; abortController: AbortController; validOrigin: SessionOrigin | undefined },
@@ -350,9 +346,26 @@ async function dispatchAgentRun(
     resumed: Boolean(claudeSessionId),
   });
 
-  const baseMessage = claudeSessionId ? message : prependJournalPointer(message, workspacePath);
-  const decoratedMessage = withAttachedFileMarker(baseMessage, extras.attachedFilePaths);
+  const decoratedMessage = decorateMessageForCli({
+    message,
+    workspaceDir: workspacePath,
+    attachedFiles: extras.attachedFiles,
+    resumed: Boolean(claudeSessionId),
+  });
 
+  // Deliberately not awaited — the request returns the SSE stream immediately
+  // and the run continues past it. The terminal `.catch` is the safety net for
+  // anything its own try/catch/finally misses; a bare `void` would only hide
+  // such a failure from the linter, not from the process.
+  //
+  // BEHAVIOUR NOTE, revisit if the supervisor story changes: before this
+  // `.catch` existed, a rejection escaping `runAgentInBackground` reached the
+  // process-level `unhandledRejection` handler in server/index.ts, which logs
+  // and `process.exit(1)` — one failed background run bounced the whole
+  // server, taking every other session's SSE stream with it. Catching keeps
+  // those sessions alive, at the cost of staying up after a failure a
+  // supervisor restart would have cleared. To return to fail-fast, rethrow
+  // from the handler.
   runAgentInBackground({
     decoratedMessage,
     role,
@@ -365,26 +378,31 @@ async function dispatchAgentRun(
     attachments: extras.attachments,
     userTimezone,
     origin: validOrigin,
-  });
+  }).catch(logBackgroundError("agent", "background agent run failed"));
 }
 
 interface RequestExtras {
   attachments: Attachment[] | undefined;
-  /** Workspace-relative paths of every file the user attached or
-   *  selected for this turn, in declaration order. Surfaced to the
-   *  LLM via one `[Attached file: <path>]` line per entry, prepended
-   *  to the user message so path-passing tools (e.g. `editImages`)
-   *  and the LLM itself can reference each file by path.
+  /** Every file the user attached or selected for this turn, in
+   *  declaration order. Surfaced to the LLM via one
+   *  `[Attached file: <path>]` line per entry, prepended to the user
+   *  message so path-passing tools (e.g. `editImages`) and the LLM
+   *  itself can reference each file by path. Entries that carry the
+   *  name the file had on the user's machine also announce it, so the
+   *  model can save a result back under that name (#2308).
    *  `persistInlineBytesAsPaths` ensures every well-formed attachment
    *  carries a path before this runs, so this is empty only when the
    *  request had no attachments at all (or every entry was malformed
    *  and dropped). */
-  attachedFilePaths: string[];
+  attachedFiles: AttachedFile[];
 }
 
-/** Pluck workspace-relative paths out of `attachments[]`. Used for
+/** Pluck the attached files out of `attachments[]`. Used for
  *  persistence + broadcast of the user message: the Vue UI renders
- *  these as attachment chips next to the chat bubble.
+ *  these as attachment chips next to the chat bubble, labelled with
+ *  `filename` when the upload carried one — the stored basename is a
+ *  hex id, so without it the history shows `b458a5d0.csv` for a file
+ *  the user knows as `商品カタログ_v2.csv` (#2308).
  *  `persistInlineBytesAsPaths` runs first, so by the time we get
  *  here every well-formed entry already carries a `path` and chips
  *  round-trip for bridge attachments too — not just Vue uploads.
@@ -401,15 +419,19 @@ interface RequestExtras {
  *  where `attachments` is a truthy non-array. Without it `for...of`
  *  would throw and bypass the rollback path that calls `endRun`,
  *  leaving the session locked as running (#1052 review). */
-export function collectAttachedPaths(attachments: Attachment[] | undefined): string[] {
+export function collectAttachedFiles(attachments: Attachment[] | undefined): AttachedFile[] {
   if (!Array.isArray(attachments) || attachments.length === 0) return [];
-  const paths: string[] = [];
+  const files: AttachedFile[] = [];
   for (const att of attachments) {
     if (typeof att.path !== "string" || att.path.length === 0) continue;
     if (!isAttachmentPath(att.path) && !isImagePath(att.path)) continue;
-    paths.push(att.path);
+    // Same gate as the LLM marker, deliberately: a name we refuse to tell
+    // the model must not be what the chip claims the file is called, or
+    // the user and the agent end up discussing different filenames.
+    const filename = sanitiseOriginalFilename(att.filename);
+    files.push({ path: att.path, ...(filename ? { filename } : {}) });
   }
-  return paths;
+  return files;
 }
 
 /** Bridge-only compat: external bridge clients may still ship a
@@ -480,7 +502,11 @@ async function persistInlineBytesAsPaths(attachments: Attachment[] | undefined):
     }
     if (typeof att.data === "string" && att.data.length > 0 && typeof att.mimeType === "string" && att.mimeType.length > 0) {
       const saved = await saveAttachment(att.data, att.mimeType);
-      result.push({ path: saved.relativePath, mimeType: saved.mimeType });
+      // Carry `filename` across the rewrite. Bridges that know the
+      // sender's filename already send it (Telegram documents pass
+      // `doc.file_name`), and dropping it here is what kept the name
+      // from ever reaching the model (#2308).
+      result.push({ path: saved.relativePath, mimeType: saved.mimeType, ...(att.filename ? { filename: att.filename } : {}) });
       continue;
     }
     log.warn("agent", "attachment has neither path nor inline bytes — dropping");
@@ -514,10 +540,10 @@ async function persistInlineBytesAsPaths(attachments: Attachment[] | undefined):
  *  before this runs. */
 export async function prepareRequestExtras(attachments: Attachment[] | undefined): Promise<RequestExtras> {
   if (!Array.isArray(attachments) || attachments.length === 0) {
-    return { attachments: undefined, attachedFilePaths: [] };
+    return { attachments: undefined, attachedFiles: [] };
   }
   const result: Attachment[] = [];
-  const attachedFilePaths: string[] = [];
+  const attachedFiles: AttachedFile[] = [];
   for (const att of attachments) {
     if (typeof att.path !== "string" || att.path.length === 0) {
       log.warn("agent", "attachment has no path after normalisation — dropping");
@@ -529,11 +555,11 @@ export async function prepareRequestExtras(attachments: Attachment[] | undefined
     // actually loaded — otherwise the LLM gets told a bogus path
     // exists (Codex review on PR #1084 follow-up to #1052).
     result.push(resolved);
-    attachedFilePaths.push(att.path);
+    attachedFiles.push({ path: att.path, ...(att.filename ? { filename: att.filename } : {}) });
   }
   return {
     attachments: result.length > 0 ? result : undefined,
-    attachedFilePaths,
+    attachedFiles,
   };
 }
 
@@ -567,30 +593,6 @@ async function loadImageFromPath(value: string, declaredMimeType: string | undef
     log.warn("agent", "failed to load selected-image bytes from path", { path: value, error: errorMessage(err) });
     return undefined;
   }
-}
-
-// Drop any path containing characters that could break the
-// `[Attached file: <path>]` marker line (`\r`, `\n`) or its closing
-// bracket (`]`). Such a path would let request-controlled input
-// inject arbitrary text into the privileged prompt prefix — the
-// path itself reaches the marker straight from the request body.
-// CodeRabbit review on #1045.
-const UNSAFE_MARKER_CHARS_RE = /[\r\n\]]/;
-
-/** Marker prepended to the LLM-bound user message that tells the
- *  model which workspace files are attached / selected for this turn.
- *  One `[Attached file: <path>]` line is emitted per path so multi-
- *  file flows (e.g. paste one image + pick another → "combine these")
- *  surface every path to the model — `editImages` then receives the
- *  full list in `imagePaths`. The user's persisted (jsonl) and
- *  broadcast (UI) message is the raw text — these marker lines are
- *  added strictly on the path to Claude. The system prompt teaches
- *  the model how to interpret them. */
-export function withAttachedFileMarker(message: string, attachedFilePaths: string[]): string {
-  const safePaths = attachedFilePaths.filter((relPath) => !UNSAFE_MARKER_CHARS_RE.test(relPath));
-  if (safePaths.length === 0) return message;
-  const markerLines = safePaths.map((relPath) => `[Attached file: ${relPath}]`).join("\n");
-  return `${markerLines}\n\n${message}`;
 }
 
 // ── HTTP route ──────────────────────────────────────────────────────
@@ -653,9 +655,9 @@ interface BackgroundRunParams {
 // (which would appear as separate cards on session reload).
 //
 // `pendingSkill` is set when a `tool_call` with `toolName === "Skill"`
-// arrives. The next non-empty text flush IS the SKILL.md body that
-// Claude CLI synthesises — gets tagged as `type: "skill"` instead of
-// `type: "text"` and consumes the flag. (#1218)
+// arrives. The SKILL.md body Claude CLI synthesises then follows as an
+// `INJECTED_TEXT` event and consumes the flag — see `handleInjectedText`,
+// which turns it into a `type: "skill"` entry. (#1218, #2821)
 //
 // `toolUseId` is tracked alongside the slug so we can recognise the
 // matching `tool_call_result` (which Claude CLI emits between the
@@ -671,63 +673,25 @@ interface EventContext {
   resultsFilePath: string;
   toolArgsCache: ReturnType<typeof createArgsCache>;
   textAccumulator: string[];
-  pendingSkill: { skillName: string; toolUseId: string } | null;
+  pendingSkill: PendingSkill | null;
+  // The most recent assistant burst, kept for the turn-end Web Push. Each flush
+  // overwrites it, so at run-end it holds the reply the user is waiting on —
+  // the only thing that knows WHAT finished (#2901). Held here rather than
+  // re-read from the jsonl, which would mean reading a whole long session back
+  // just to quote its last paragraph.
+  lastAssistantText: string;
 }
 
 const CLAUDE_CLI_SKILL_BODY_PREFIX = "Base directory for this skill: ";
-
-// #1218 — state-machine helpers for `pendingSkill`. Extracted so
-// `handleAgentEvent` stays under the cognitive-complexity cap and so
-// the leak-fix logic (Codex iter-2: clear on mismatched
-// tool_call_result + claudeSessionId, in addition to the iter-1
-// "non-Skill tool_call" clear) lives in one named place.
-//
-// When the model invokes a skill, Claude CLI emits the SKILL.md
-// body as the next assistant text. We track that expectation here:
-// the structural signal is `toolName === "Skill"` + `args.skill`
-// slug, not a body-text prefix, so it survives any rewording Claude
-// CLI might do to the synthesised body.
-
-// Narrow the helpers to only the slot they read/mutate so the
-// state-machine unit test in test/agent/ doesn't have to construct
-// the full `EventContext` (chatSessionId, resultsFilePath, etc).
-type PendingSkillSlot = Pick<EventContext, "pendingSkill">;
-
-function updatePendingSkillOnToolCall(ctx: PendingSkillSlot, event: { toolName: string; toolUseId: string; args: unknown }): void {
-  // Any non-Skill tool_call resets the pending state. Without this,
-  // a Skill call followed by another tool (Bash, etc.) without a
-  // body flush in between would leak `pendingSkill` and miscategorise
-  // a later unrelated assistant text as a skill body.
-  if (event.toolName !== "Skill") {
-    ctx.pendingSkill = null;
-    return;
-  }
-  const skillSlug = isRecord(event.args) && typeof event.args.skill === "string" ? event.args.skill : null;
-  ctx.pendingSkill = skillSlug ? { skillName: skillSlug, toolUseId: event.toolUseId } : null;
-}
-
-// The Skill's own tool_call_result (matching toolUseId) carries
-// "Launching skill: X" content; the body follows in the next text
-// event so we leave `pendingSkill` set. A tool_call_result with any
-// OTHER id means a different tool's result interleaved before the
-// body — sequence broken, clear the flag so a later unrelated
-// assistant text isn't mis-tagged as `type: "skill"`.
-function updatePendingSkillOnToolCallResult(ctx: PendingSkillSlot, toolUseId: string): void {
-  if (ctx.pendingSkill && toolUseId !== ctx.pendingSkill.toolUseId) {
-    ctx.pendingSkill = null;
-  }
-}
-
-// Exported for the unit test in test/agent/test_pendingSkillStateMachine.ts.
-export const _updatePendingSkillOnToolCallForTest = updatePendingSkillOnToolCall;
-export const _updatePendingSkillOnToolCallResultForTest = updatePendingSkillOnToolCallResult;
 
 // Returns true if the event was handled "out of band" (no pub-sub
 // broadcast, no jsonl append). Right now only `claudeSessionId`
 // events fall into that bucket — they update meta and are otherwise
 // invisible to clients. Everything else is treated as "normal flow":
 // broadcast + optional jsonl append + optional tool-trace side effect.
-async function handleAgentEvent(event: Awaited<ReturnType<typeof runAgent>> extends AsyncGenerator<infer E> ? E : never, ctx: EventContext): Promise<void> {
+type AgentStreamEvent = Awaited<ReturnType<typeof runAgent>> extends AsyncGenerator<infer E> ? E : never;
+
+async function handleAgentEvent(event: AgentStreamEvent, ctx: EventContext): Promise<void> {
   if (event.type === EVENT_TYPES.claudeSessionId) {
     await flushTextAccumulator(ctx);
     // claudeSessionId is a meta event — never part of a Skill→body
@@ -737,7 +701,11 @@ async function handleAgentEvent(event: Awaited<ReturnType<typeof runAgent>> exte
     await setClaudeId(ctx.chatSessionId, event.id);
     return;
   }
-  pushSessionEvent(ctx.chatSessionId, event as Record<string, unknown>);
+  if (event.type === INJECTED_TEXT) {
+    await handleInjectedText(ctx, event.message);
+    return;
+  }
+  pushSessionEvent(ctx.chatSessionId, event);
 
   if (event.type === EVENT_TYPES.text) {
     // Accumulate text chunks instead of writing each one to jsonl.
@@ -782,15 +750,44 @@ async function handleAgentEvent(event: Awaited<ReturnType<typeof runAgent>> exte
   }).catch(logBackgroundError("tool-trace"));
 }
 
+// Text the CLI injected as a `user`-role message. With a Skill call pending
+// this IS the SKILL.md body, so it becomes a `skill` entry right here instead
+// of being broadcast as `text` and re-classified at the next flush. Publishing
+// it as `text` first is what put SKILL.md bodies into bridge replies (#2821):
+// the canvas could undo it by replacing the trailing card, but a consumer that
+// accumulates text events — every bridge — cannot.
+//
+// Without a pending Skill the injection is something we have not seen the CLI
+// do. Fall back to the old treatment (broadcast + accumulate) so no content is
+// lost, and warn so the new shape is discoverable.
+async function handleInjectedText(ctx: EventContext, message: string): Promise<void> {
+  if (!message) return;
+  const skill = ctx.pendingSkill;
+  if (!skill) {
+    log.warn("agent", "user-role text arrived with no Skill call pending — treating it as assistant text", {
+      preview: message.slice(0, INJECTED_TEXT_LOG_PREVIEW_MAX),
+    });
+    pushSessionEvent(ctx.chatSessionId, { type: EVENT_TYPES.text, message });
+    ctx.textAccumulator.push(message);
+    return;
+  }
+  ctx.pendingSkill = null;
+  // Whatever streamed before the body is the assistant's own prose; flush it
+  // (as plain text, the flag is already cleared) so jsonl order is preserved.
+  await flushTextAccumulator(ctx);
+  await writeSkillEntry(ctx, skill.skillName, message);
+}
+
 // Write the accumulated streaming text chunks as one consolidated
 // jsonl line. Called at the end of each agent run (success or error)
 // so the session transcript has exactly one assistant text entry
 // per response, not N per-chunk entries.
 //
-// When `ctx.pendingSkill` is set (preceding tool_call had
-// `toolName === "Skill"`), the flushed text is the SKILL.md body
-// Claude CLI synthesised — write it as `type: "skill"` instead of
-// `type: "text"` and consume the flag (#1218).
+// `ctx.pendingSkill` still being set here means the SKILL.md body reached us as
+// ASSISTANT text rather than the injected `user`-role message `handleInjectedText`
+// expects. No CLI version we have measured does that, so this is the degradation
+// path for a future one: tag the flush as `type: "skill"` (#1218) and consume the
+// flag, accepting that the body was already broadcast as text (#2821).
 async function flushTextAccumulator(ctx: EventContext): Promise<void> {
   if (ctx.textAccumulator.length === 0) return;
   const fullText = ctx.textAccumulator.join("");
@@ -803,9 +800,12 @@ async function flushTextAccumulator(ctx: EventContext): Promise<void> {
   ctx.pendingSkill = null;
 
   if (skill) {
-    await writeSkillEntry(ctx, skill.skillName, fullText);
+    // Only the part after the SKILL.md body is something the user said to
+    // them; the body itself is instruction content for the model.
+    recordPushReply(ctx, await writeSkillEntry(ctx, skill.skillName, fullText));
     return;
   }
+  recordPushReply(ctx, fullText);
   await appendSessionLine(
     ctx.chatSessionId,
     JSON.stringify({
@@ -831,7 +831,11 @@ async function flushTextAccumulator(ctx: EventContext): Promise<void> {
 // the SKILL.md body on disk as a structural delimiter; the reply
 // portion gets persisted as a SECOND entry of `type: "text"` so it
 // stays visible after the user collapses the skill card.
-async function writeSkillEntry(ctx: EventContext, skillName: string, body: string): Promise<void> {
+/** Writes the skill entry and, when the CLI emitted a genuine reply in the same
+ *  burst, that reply too. Returns the reply so the caller can decide what the
+ *  completion push quotes — it is the only user-facing part of a Skill burst
+ *  (Codex review on #2909). */
+async function writeSkillEntry(ctx: EventContext, skillName: string, body: string): Promise<string> {
   const resolved = await resolveSkillMetadata(skillName);
   // Canary: skill detection is sequence-based (not body-prefix based),
   // but we still cross-check the prefix as a format-drift signal.
@@ -866,14 +870,15 @@ async function writeSkillEntry(ctx: EventContext, skillName: string, body: strin
     skillDescription: resolved.description,
     message: skillPart,
   };
-  pushSessionEvent(ctx.chatSessionId, skillPayload as Record<string, unknown>);
+  pushSessionEvent(ctx.chatSessionId, skillPayload);
   await appendSessionLine(ctx.chatSessionId, JSON.stringify(skillPayload));
 
   if (replyPart) {
     const textPayload = { source: "assistant", type: EVENT_TYPES.text, message: replyPart };
-    pushSessionEvent(ctx.chatSessionId, textPayload as Record<string, unknown>);
+    pushSessionEvent(ctx.chatSessionId, textPayload);
     await appendSessionLine(ctx.chatSessionId, JSON.stringify(textPayload));
   }
+  return replyPart;
 }
 
 interface SkillMetadata {
@@ -909,40 +914,6 @@ async function resolveSkillMetadata(skillName: string): Promise<SkillMetadata> {
   }
 }
 
-/** Split the consolidated text Claude CLI emits after a `Skill`
- *  tool_call into the SKILL.md body half (synthesised by Claude CLI)
- *  and the LLM's actual reply half. Without this, the entire blob
- *  gets tagged `type: "skill"`, so when the user collapses the
- *  card their actual reply disappears (#1218 reproducer: shiritori
- *  skill, where the body ends with a "respond now" instruction and
- *  the LLM's first move is concatenated to the same text block).
- *
- *  Structural split: the SKILL.md body is on disk, available via
- *  `discoverSkills()`. We find that exact substring inside the
- *  message and slice. Optional `ARGUMENTS: <user_input>` line that
- *  Claude CLI appends when the SKILL.md uses `{{ARGUMENTS}}` is
- *  consumed too. Returns the whole message as `skillPart` with
- *  empty `replyPart` when `skillBody` is empty (discovery missed)
- *  or not found verbatim (Claude CLI changed the inlining format —
- *  the canary log warn fires in that case). */
-function splitSkillAndReply(message: string, skillBody: string | null): { skillPart: string; replyPart: string } {
-  if (!skillBody) return { skillPart: message, replyPart: "" };
-  const trimmedBody = skillBody.trim();
-  if (!trimmedBody) return { skillPart: message, replyPart: "" };
-  const idx = message.indexOf(trimmedBody);
-  if (idx < 0) return { skillPart: message, replyPart: "" };
-  let cursor = idx + trimmedBody.length;
-  // Skip the optional ARGUMENTS line + trailing whitespace.
-  const argMatch = /^\s*ARGUMENTS:[^\n]*\n?/.exec(message.slice(cursor));
-  if (argMatch) cursor += argMatch[0].length;
-  const skillPart = message.slice(0, cursor).trimEnd();
-  const replyPart = message.slice(cursor).replace(/^\s+/, "");
-  return { skillPart, replyPart };
-}
-
-// Exported for the unit test in test/agent/test_skillBodySplit.ts.
-export const _splitSkillAndReplyForTest = splitSkillAndReply;
-
 // Helper kept commented (instead of deleted) alongside the
 // publishNotification call below — see the duplicate-notification
 // comment near `endRun()` in `runAgentInBackground` for context.
@@ -964,59 +935,6 @@ export const _splitSkillAndReplyForTest = splitSkillAndReply;
 //   }
 // }
 
-/** A stale `--resume` failure we can recover from by retrying without it: an
- *  error event carrying a stale-session message, while failover budget remains. */
-function isRecoverableStaleSession(event: { type: string; message?: unknown }, attemptsRemaining: number): boolean {
-  return attemptsRemaining > 0 && event.type === EVENT_TYPES.error && typeof event.message === "string" && isStaleSessionError(event.message);
-}
-
-/** The transient MCP-broker startup race (#2057): the CLI couldn't resolve the
- *  permission-prompt tool because the broker's stdio wasn't connected when the
- *  first tool call ran. Recoverable by waiting a moment and replaying the SAME
- *  turn — nothing executed, the first tool call is what failed. Hits fresh
- *  sessions too, so it carries a budget independent of `--resume`. */
-function isRecoverableBrokerNotReady(event: { type: string; message?: unknown }, attemptsRemaining: number): boolean {
-  return attemptsRemaining > 0 && event.type === EVENT_TYPES.error && typeof event.message === "string" && isMcpBrokerNotReadyError(event.message);
-}
-
-// How long to let the broker finish connecting before replaying (#2057). The
-// forensics show it comes up a few seconds after losing the race.
-const BROKER_RECONNECT_WAIT_MS = 3 * ONE_SECOND_MS;
-
-// Abortable wait so a stop during the retry pause ends promptly instead of
-// spawning a doomed replay after the user already cancelled.
-const abortableSleep = (delayMs: number, signal: AbortSignal): Promise<void> =>
-  new Promise((resolve) => {
-    if (signal.aborted) {
-      resolve();
-      return;
-    }
-    const timer = setTimeout(resolve, delayMs);
-    signal.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        resolve();
-      },
-      { once: true },
-    );
-  });
-
-type RecoveryKind = "stale" | "broker" | null;
-
-interface RetryBudgets {
-  stale: number;
-  broker: number;
-}
-
-/** Classify an event into the one recovery it warrants, or null. Budgets are
- *  consumed by the caller after a successful classification. */
-function detectRecovery(event: { type: string; message?: unknown }, budgets: RetryBudgets): RecoveryKind {
-  if (isRecoverableStaleSession(event, budgets.stale)) return "stale";
-  if (isRecoverableBrokerNotReady(event, budgets.broker)) return "broker";
-  return null;
-}
-
 // Clear the stale `--resume` id and rebuild the turn from the local jsonl so the
 // replay carries context without the bad session id (#211). Returns the message
 // to replay; the caller drops the claude session id.
@@ -1031,15 +949,58 @@ async function recoverStaleSession(chatSessionId: string, decoratedMessage: stri
   return preamble ? `${preamble}${decoratedMessage}` : decoratedMessage;
 }
 
-// Wait for the broker to connect, then let the caller replay the same turn
-// unchanged (#2057). Surfaces a status event so the pause isn't read as a hang.
-async function recoverBrokerNotReady(chatSessionId: string, abortSignal: AbortSignal): Promise<void> {
-  log.warn("agent", "mulmoclaude MCP broker not ready — retrying after a short wait", { chatSessionId });
+// Wait for the broker to connect, then say whether replaying the same turn can
+// still succeed (#2057, #2842). Surfaces a status event so the pause isn't read
+// as a hang.
+//
+// The startup beacon (#2898) is read on both sides of the wait, because only
+// the SECOND reading separates the two failures that produce one identical CLI
+// error: a broker that lost the race by a moment sends its beacon during the
+// wait and is fixed by a replay, while one that never came up sends nothing and
+// a replay merely buys another full connect-wait before the same error — the
+// 100 s the reporter measured.
+type BrokerRecoveryOutcome = "replay" | "give-up" | "aborted";
+
+async function recoverBrokerNotReady(chatSessionId: string, abortSignal: AbortSignal): Promise<BrokerRecoveryOutcome> {
+  // Capture WHICH spawn this is before waiting, then ask about that one on both
+  // sides. The turn's own spawn id is created inside `runAgent` and never leaves
+  // it, so "the spawn we are waiting on" has to be read from the readiness
+  // state — and reading it once, up front, is what stops the answer from
+  // drifting to a later spawn while the wait runs (Codex review on #2932).
+  const spawn = getCurrentBrokerSpawn(chatSessionId);
+  const readyBeforeWait = spawn?.ready ?? null;
   pushSessionEvent(chatSessionId, {
     type: EVENT_TYPES.status,
-    message: "Tools are still starting up — retrying…",
+    message: "Tools are still starting up…",
   });
-  await abortableSleep(BROKER_RECONNECT_WAIT_MS, abortSignal);
+  // Two clocks, deliberately. The reconnect pause is the one a REPLAY costs and
+  // it is unchanged. The decision window is longer and only the give-up path
+  // pays it: concluding "no beacon, so the broker never came up" is unsound
+  // until the beacon has run out of delivery attempts, and refusing a replay on
+  // a beacon still in flight would break the recovery this wait exists for.
+  const paused = abortableSleep(BROKER_RECONNECT_WAIT_MS, abortSignal);
+  // Asked about the spawn captured above, so a later one cannot answer for it.
+  // With no spawn on record there is nothing to wait for — that is a turn with
+  // no broker, and `null` is the honest reading.
+  const ready =
+    spawn === null ? null : await awaitBrokerReady(() => getBrokerReady(chatSessionId, spawn.spawnId), BROKER_READY_DECISION_WINDOW_MS, abortSignal);
+  await paused;
+  // A stop cuts both short, so "no beacon yet" says nothing about the broker
+  // here. Judging anyway would log a diagnosis for a turn the user cancelled —
+  // and the caller ends it either way.
+  if (abortSignal.aborted) return "aborted";
+
+  const verdict = judgeBrokerReplay(readyBeforeWait !== null, ready !== null);
+  const detail = { chatSessionId, brokerEverReady: ready !== null, reason: verdict.reason, ...(ready ?? {}) };
+  if (verdict.replay) {
+    log.warn("agent", "mulmoclaude MCP broker was not ready — replaying the turn", detail);
+    return "replay";
+  }
+  log.warn("agent", "mulmoclaude MCP broker never reported ready — not replaying, the same wait would end in the same error", {
+    ...detail,
+    hint: "Look for `[mcp] broker ready` and `broker=` in server/system/logs/; `broker=tsx` means this install lacks the prebuilt broker bundle.",
+  });
+  return "give-up";
 }
 
 // What the failover stream loop reads to (re)invoke `runAgent`. A
@@ -1060,13 +1021,18 @@ interface FailoverStreamArgs {
 // recovery the stream asked for (or null) plus whether a real error surfaced. A
 // recovery-triggering event is swallowed (the caller retries); its error is not
 // counted, so a recovered pass reports didError=false.
+//
+// The swallowed event comes back with it. A recovery can still be REFUSED after
+// the fact — the broker one is, when nothing ever reported ready (#2842) — and
+// then this is the only copy of the failure left to show the user.
 async function streamOnce(
   runArgs: Parameters<typeof runAgent>[0],
   budgets: RetryBudgets,
   eventCtx: EventContext,
-): Promise<{ recovery: RecoveryKind; didError: boolean }> {
+): Promise<{ recovery: RecoveryKind; didError: boolean; swallowed: AgentStreamEvent | null }> {
   let recovery: RecoveryKind = null;
   let didError = false;
+  let swallowed: AgentStreamEvent | null = null;
   // A broker-not-ready replay is only safe when NOTHING executed — the failing
   // first tool call is blocked at the permission check. Once ANY tool has
   // completed successfully (an auto-approved Bash/Write, or a tool that ran
@@ -1080,13 +1046,16 @@ async function streamOnce(
     // Swallow the error — the caller is about to recover. `break` abandons the
     // generator; the event is only yielded after the CLI exited, so the
     // subprocess is already dead and `for await`'s return() is the only cleanup.
-    if (recovery) break;
+    if (recovery) {
+      swallowed = event;
+      break;
+    }
     // A yielded error event (non-zero exit, missing binary, a tool surfacing an
     // error) is a real failure even though the generator didn't throw.
     if (event.type === EVENT_TYPES.error) didError = true;
     await handleAgentEvent(event, eventCtx);
   }
-  return { recovery, didError };
+  return { recovery, didError, swallowed };
 }
 
 // A recovery-triggering error is swallowed before `handleAgentEvent`, so it
@@ -1096,6 +1065,9 @@ async function streamOnce(
 function discardAbortedPass(eventCtx: EventContext): void {
   eventCtx.textAccumulator.length = 0;
   eventCtx.pendingSkill = null;
+  // Same reason as the accumulator: the abandoned pass's text must not become
+  // the replayed pass's push body.
+  eventCtx.lastAssistantText = "";
 }
 
 // Drive `runAgent` for one turn, recovering once from a stale `--resume` id
@@ -1134,15 +1106,35 @@ async function runAgentStreamWithFailover(args: FailoverStreamArgs, eventCtx: Ev
     didError = didError || pass.didError;
     if (!pass.recovery) break;
 
-    discardAbortedPass(eventCtx);
     if (pass.recovery === "stale") {
+      discardAbortedPass(eventCtx);
       budgets.stale--;
       currentMessage = await recoverStaleSession(chatSessionId, decoratedMessage);
       currentClaudeSessionId = undefined;
-    } else {
-      budgets.broker--;
-      await recoverBrokerNotReady(chatSessionId, abortSignal);
+      continue;
     }
+
+    budgets.broker--;
+    const outcome = await recoverBrokerNotReady(chatSessionId, abortSignal);
+    if (outcome === "replay") {
+      discardAbortedPass(eventCtx);
+      continue;
+    }
+    // Every path below this line ends the turn, so the pass's streamed text is
+    // the last there will be and is kept rather than discarded. Discarding is
+    // only correct ahead of a replay, whose consolidated jsonl entry it would
+    // otherwise be concatenated into.
+    //
+    // A stop gets the same treatment an ordinary cancel does, which keeps what
+    // was streamed before it (`flushTextAccumulator` at the end of the run).
+    // Discarding here made a cancel during this particular wait the one cancel
+    // that silently dropped the reply (CodeRabbit review on #2931).
+    if (outcome === "aborted") break;
+    // Refused: the broker never came up, so the error the pass died on was
+    // swallowed for a replay that is no longer happening. Surface it (#2842).
+    if (pass.swallowed) await handleAgentEvent(pass.swallowed, eventCtx);
+    didError = true;
+    break;
   }
   return didError;
 }
@@ -1156,6 +1148,7 @@ async function runAgentInBackground(params: BackgroundRunParams): Promise<void> 
     resultsFilePath,
     toolArgsCache,
     textAccumulator: [],
+    lastAssistantText: "",
     pendingSkill: null,
   };
 
@@ -1187,7 +1180,7 @@ async function runAgentInBackground(params: BackgroundRunParams): Promise<void> 
       message: String(err),
     });
   } finally {
-    await finalizeRun(chatSessionId, params.origin, didError, requestStartedAt);
+    await finalizeRun(chatSessionId, params.origin, didError, requestStartedAt, eventCtx.lastAssistantText);
   }
 }
 
@@ -1195,7 +1188,13 @@ async function runAgentInBackground(params: BackgroundRunParams): Promise<void> 
 // a hidden worker session or fire the normal post-turn side effects.
 // Split out of `runAgentInBackground` to keep that function under the
 // cognitive-complexity threshold.
-async function finalizeRun(chatSessionId: string, origin: SessionOrigin | undefined, didError: boolean, requestStartedAt: number): Promise<void> {
+async function finalizeRun(
+  chatSessionId: string,
+  origin: SessionOrigin | undefined,
+  didError: boolean,
+  requestStartedAt: number,
+  replyText: string,
+): Promise<void> {
   endRun(chatSessionId);
 
   if (origin === SESSION_ORIGINS.system) {
@@ -1226,7 +1225,7 @@ async function finalizeRun(chatSessionId: string, origin: SessionOrigin | undefi
   // excluded — those aren't the user waiting in the browser; missing origin means
   // "human" by convention). No-op unless enabled AND RemoteHost is connected.
   if (origin === undefined || origin === SESSION_ORIGINS.human) {
-    notifyTaskFinished(chatSessionId, didError).catch(logBackgroundError("web-push"));
+    notifyTaskFinished(chatSessionId, didError, replyText).catch(logBackgroundError("web-push"));
   }
 }
 
@@ -1285,20 +1284,11 @@ function runPostTurnSideEffects(chatSessionId: string, requestStartedAt: number)
 // Read claudeSessionId from meta (primary) or jsonl (legacy fallback).
 async function readClaudeSessionIdFromSession(chatSessionId: string): Promise<string | undefined> {
   const meta = await readSessionMeta(chatSessionId);
-  if (meta?.claudeSessionId) return meta.claudeSessionId as string;
+  if (meta?.claudeSessionId) return meta.claudeSessionId;
   // Legacy scan: search jsonl lines backwards for a claudeSessionId event
   const jsonl = await readSessionJsonl(chatSessionId);
   if (!jsonl) return undefined;
-  const lines = jsonl.split("\n").filter(Boolean);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    try {
-      const entry = JSON.parse(lines[i]);
-      if (entry.type === EVENT_TYPES.claudeSessionId && entry.id) return entry.id;
-    } catch {
-      // skip malformed lines
-    }
-  }
-  return undefined;
+  return findLastSessionEntry(jsonl, (entry) => (entry.type === EVENT_TYPES.claudeSessionId && isNonEmptyString(entry.id) ? entry.id : undefined));
 }
 
 // Read the session jsonl and render the transcript preamble used on

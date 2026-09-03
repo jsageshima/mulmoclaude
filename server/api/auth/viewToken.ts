@@ -25,10 +25,9 @@ import type { Request, Response, NextFunction } from "express";
 import { getCurrentToken } from "./token.js";
 import { unauthorized } from "../../utils/httpError.js";
 import { ONE_HOUR_MS } from "../../utils/time.js";
+import { isRecord, isUnknownArray } from "../../utils/types.js";
 
 export type ViewCapability = "read" | "write";
-
-const CAPABILITIES: readonly ViewCapability[] = ["read", "write"];
 
 function isCapability(value: unknown): value is ViewCapability {
   return value === "read" || value === "write";
@@ -59,7 +58,7 @@ function signPayload(payloadB64: string, key: string): string {
  *  the least-privilege default `["read"]`; undefined requested ⇒ grant the
  *  full declared set. The result is `declared ∩ requested`. */
 export function clampCapabilities(declared: ViewCapability[] | undefined, requested: ViewCapability[] | undefined): ViewCapability[] {
-  const declaredCaps = declared && declared.length > 0 ? declared : (["read"] as ViewCapability[]);
+  const declaredCaps: ViewCapability[] = declared && declared.length > 0 ? declared : ["read"];
   const requestedCaps = requested && requested.length > 0 ? requested : declaredCaps;
   return declaredCaps.filter((cap) => requestedCaps.includes(cap));
 }
@@ -96,18 +95,30 @@ export function verifyViewToken(token: string, nowMs: number = Date.now()): View
   const expectedBuf = Buffer.from(expectedSig);
   if (providedBuf.length !== expectedBuf.length) return null;
   if (!timingSafeEqual(providedBuf, expectedBuf)) return null;
-  let parsed: unknown;
+  const payload = decodePayload(payloadB64);
+  if (payload === null || nowMs >= payload.exp) return null;
+  return payload;
+}
+
+/** Decode the (already signature-verified) payload segment. The payload is
+ *  rebuilt field by field from what was actually checked, so a token minted by
+ *  a different version of this file can never smuggle an unvalidated shape
+ *  through. Expiry is the caller's check — this is pure decoding. */
+function decodePayload(payloadB64: string): ViewTokenPayload | null {
+  const parsed = parseJson(Buffer.from(payloadB64, "base64url").toString("utf8"));
+  if (!isRecord(parsed)) return null;
+  const { slug, caps, exp } = parsed;
+  if (typeof slug !== "string" || typeof exp !== "number") return null;
+  if (!isUnknownArray(caps) || !caps.every(isCapability)) return null;
+  return { slug, caps, exp };
+}
+
+function parseJson(text: string): unknown {
   try {
-    parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+    return JSON.parse(text);
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== "object") return null;
-  const candidate = parsed as Record<string, unknown>;
-  if (typeof candidate.slug !== "string" || typeof candidate.exp !== "number") return null;
-  if (!Array.isArray(candidate.caps) || !candidate.caps.every(isCapability)) return null;
-  if (nowMs >= candidate.exp) return null;
-  return { slug: candidate.slug, caps: candidate.caps as ViewCapability[], exp: candidate.exp };
 }
 
 /** Express middleware factory guarding a `view-data` route: require a valid
@@ -133,14 +144,27 @@ export function requireViewToken(action: ViewCapability) {
 // Matches a view-data request path with or without the `/api` mount prefix:
 // the global CSRF middleware sees `/api/collections/<slug>/view-data` while
 // the `/api`-mounted bearer closure sees `/collections/<slug>/view-data`.
-// Anchored both ends; `[^/]+` is the slug segment.
+// Anchored both ends; `[^/]+` is the slug segment. Two separate regexes
+// (base path / the token-scoped mutate-action endpoint) rather than one
+// with an optional tail — the combined form trips the unsafe-regex lint.
 const VIEW_DATA_PATH_RE = /^\/(?:api\/)?collections\/[^/]+\/view-data$/;
+const VIEW_DATA_ACTION_PATH_RE = /^\/(?:api\/)?collections\/[^/]+\/view-data\/actions\/[^/]+$/;
+const VIEW_DATA_QUERY_PATH_RE = /^\/(?:api\/)?collections\/[^/]+\/view-data\/query$/;
+const VIEW_DATA_IMAGE_PATH_RE = /^\/(?:api\/)?collections\/[^/]+\/view-data\/image$/;
 
-/** True for the view-data endpoint path (either mount base). Used in
- *  `server/index.ts` to exempt these routes from the global bearer + CSRF
- *  guards — they are guarded instead by {@link requireViewToken}. */
+/** True for the view-data endpoint paths (either mount base): the record
+ *  read/write base path, the token-scoped mutate-action endpoint, and the
+ *  aggregation-query endpoint. Used in `server/index.ts` to exempt these
+ *  routes from the global bearer + CSRF guards — they are guarded instead
+ *  by {@link requireViewToken}. A path missing here makes its endpoint
+ *  UNREACHABLE from a sandboxed view (the global guards reject first) —
+ *  add every new `/view-data/...` route to this matcher AND to the
+ *  coverage in `test/server/test_viewToken.ts`. */
 export function isViewDataPath(pathname: string): boolean {
-  return VIEW_DATA_PATH_RE.test(pathname);
+  return (
+    VIEW_DATA_PATH_RE.test(pathname) ||
+    VIEW_DATA_ACTION_PATH_RE.test(pathname) ||
+    VIEW_DATA_QUERY_PATH_RE.test(pathname) ||
+    VIEW_DATA_IMAGE_PATH_RE.test(pathname)
+  );
 }
-
-export { CAPABILITIES as VIEW_CAPABILITIES };

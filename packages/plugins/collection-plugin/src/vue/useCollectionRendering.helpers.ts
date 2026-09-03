@@ -4,7 +4,7 @@
 // function of its arguments. The composable imports these and calls them
 // from inside its computed/watch closures; behaviour is identical.
 
-import { deriveAll } from "@mulmoclaude/core/collection";
+import { deriveAll, fieldText, isCanonicalServerTime } from "@mulmoclaude/core/collection";
 import type {
   CollectionDetailResponse,
   CollectionItem,
@@ -31,12 +31,29 @@ export function stepForFieldType(type: FieldType): string | undefined {
   return undefined;
 }
 
-export function inputTypeFor(type: FieldType): string {
+/** A value the SERVER stamped and the rules froze.
+ *
+ *  A shared collection can pin a `datetime` to the server's clock, and what
+ *  reaches the UI is the canonical instant string. It must not be offered for
+ *  editing, and the reason is not tidiness: `datetime-local` cannot hold that
+ *  string, so the control renders EMPTY, and saving the record then writes the
+ *  empty (or a re-typed civil) value over a field the rules refuse to see move.
+ *  The whole update fails, with a permission error that names nothing.
+ *
+ *  Recognised by the value rather than by the schema because the declaration
+ *  that pins it lives in the app's `app.json`, which no UI reads. */
+export function isServerStamped(value: unknown): boolean {
+  return isCanonicalServerTime(value);
+}
+
+export function inputTypeFor(type: FieldType, value?: unknown): string {
   if (type === "email") return "email";
   if (type === "number") return "number";
   if (type === "money") return "number";
   if (type === "date") return "date";
-  if (type === "datetime") return "datetime-local";
+  // A server-stamped instant is shown as text, because `datetime-local` would
+  // show nothing at all. It is also disabled where it is rendered.
+  if (type === "datetime") return isServerStamped(value) ? "text" : "datetime-local";
   return "text";
 }
 
@@ -45,8 +62,8 @@ export function isExternalUrl(value: unknown): boolean {
 }
 
 export function detailText(value: unknown): string {
-  if (value === undefined || value === null || value === "") return EM_DASH;
-  return String(value);
+  const text = fieldText(value, EM_DASH);
+  return text === "" ? EM_DASH : text;
 }
 
 export function formatCell(value: unknown, type: FieldType): string {
@@ -75,7 +92,7 @@ export function resolveCurrency(field: FieldSpec, record: CollectionItem | null 
 export function formatMoney(value: unknown, currency: string | undefined, displayLocale: string): string {
   if (value === undefined || value === "") return EM_DASH;
   const amount = typeof value === "number" ? value : Number(value);
-  if (!Number.isFinite(amount)) return String(value);
+  if (!Number.isFinite(amount)) return fieldText(value, EM_DASH);
   const currencyCode = currency && currency.length > 0 ? currency : DEFAULT_CURRENCY;
   try {
     return new Intl.NumberFormat(displayLocale, { style: "currency", currency: currencyCode }).format(amount);
@@ -109,41 +126,6 @@ export function displayFieldFor(fields: Record<string, FieldSpec>, primaryKey: s
   if ("name" in fields) return "name";
   if ("title" in fields) return "title";
   return primaryKey;
-}
-
-export function uniqueRefTargets(schema: CollectionSchema): string[] {
-  const targets = new Set<string>();
-  const walk = (fields: Record<string, FieldSpec>): void => {
-    for (const field of Object.values(fields)) {
-      if (field.type === "ref" && typeof field.to === "string" && field.to.length > 0) targets.add(field.to);
-      // Sub-fields of a table can also be refs; walk one level deep
-      // (nested tables are schema-rejected, so one recursion suffices).
-      if (field.type === "table" && field.of) walk(field.of);
-    }
-  };
-  walk(schema.fields);
-  return [...targets];
-}
-
-export function uniqueEmbedTargets(schema: CollectionSchema): string[] {
-  const targets = new Set<string>();
-  // Embeds are top-level only (the schema rejects `embed` inside a
-  // table's `of`), so no recursion.
-  for (const field of Object.values(schema.fields)) {
-    if (field.type === "embed" && typeof field.to === "string" && field.to.length > 0) targets.add(field.to);
-  }
-  return [...targets];
-}
-
-/** Slugs of every SOURCE collection a `backlinks` field reverses over.
- *  Top-level only, like `embed` (the schema rejects `backlinks` inside a
- *  table's `of`). Mirrors the server's `uniqueBacklinkSources`. */
-export function uniqueBacklinkSources(schema: CollectionSchema): string[] {
-  const sources = new Set<string>();
-  for (const field of Object.values(schema.fields)) {
-    if (field.type === "backlinks" && field.from.length > 0) sources.add(field.from);
-  }
-  return [...sources];
 }
 
 export function buildRefDisplayMap(detail: CollectionDetailResponse): RefDisplayMap {
@@ -192,7 +174,7 @@ export function buildEmbedOptions(schema: CollectionSchema, items: CollectionIte
   const displayField = displayFieldFor(fields, primaryKey);
   return items
     .map((item) => {
-      const slug = String(item[primaryKey] ?? "");
+      const slug = fieldText(item[primaryKey]);
       const labelRaw = item[displayField];
       const display = typeof labelRaw === "string" && labelRaw.length > 0 ? labelRaw : slug;
       return { slug, display };

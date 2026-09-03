@@ -8,8 +8,19 @@
 //   configureAccountingServer({ workspaceRoot, logger });
 //   initAccountingEventPublisher(pubsub);
 //   app.use(createAccountingRouter());
+//
+// Multi-root hosts (MulmoTerminal — one root per project directory)
+// wire the same three, differently:
+//   configureAccountingServer({ workspaceRoot: null, logger, channelScopeForRoot });
+//   app.use(createAccountingRouter({ resolveWorkspaceRoot }));
+// `workspaceRoot: null` makes a forgotten root throw rather than
+// silently resolve another project's books; `channelScopeForRoot` maps
+// a root to the host's OPAQUE project id, which namespaces the pub/sub
+// channel names. Both are opt-in: omit them and behaviour is exactly a
+// single-workspace host's.
 
 export { createAccountingRouter } from "./router.js";
+export type { AccountingRouterOptions, AccountingDispatchRequest, AccountingActionBody } from "./router.js";
 export { configureAccountingServer } from "./context.js";
 export type { AccountingServerDeps, AccountingLogger, IPubSub } from "./context.js";
 export { initAccountingEventPublisher } from "./eventPublisher.js";
@@ -18,7 +29,7 @@ export { initAccountingEventPublisher } from "./eventPublisher.js";
 // that need to enumerate books outside the HTTP dispatch route — e.g. the
 // remote-host command channel surfacing a book picker to the mobile client.
 export { listBooks } from "./service.js";
-export type { BookSummary } from "./types.js";
+export type { BookSummary } from "../shared/types.js";
 
 // Pure date-validation helper reused by host e2e mock fixtures so the
 // mock dispatcher rejects the same malformed dates the real service does.

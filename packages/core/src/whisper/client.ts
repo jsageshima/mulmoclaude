@@ -42,6 +42,7 @@ function pickRecorderMime(): string | undefined {
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
+    // eslint-disable-next-line @typescript-eslint/no-base-to-string -- FileReader.result is `string | ArrayBuffer | null`; readAsDataURL always yields the string branch, and the rule cannot narrow it.
     reader.onload = () => resolve(String(reader.result));
     reader.onerror = () => reject(reader.error ?? new Error("FileReader failed"));
     reader.readAsDataURL(blob);
@@ -70,11 +71,11 @@ export interface VoiceCaptureCallbacks {
   /** A recognized (non-empty) segment transcript. */
   onTranscript: (text: string) => void;
   /** A segment produced no speech. */
-  onEmpty?: () => void;
+  onEmpty?: (() => void) | undefined;
   /** A recoverable error message (transport failure, permission denied, etc.). */
-  onError?: (message: string) => void;
+  onError?: ((message: string) => void) | undefined;
   /** Pushed whenever available/listening/transcribing changes. */
-  onState?: (state: VoiceCaptureState) => void;
+  onState?: ((state: VoiceCaptureState) => void) | undefined;
 }
 
 export interface VoiceCapture {

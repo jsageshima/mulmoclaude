@@ -64,11 +64,28 @@ describe("useFileContentLoader", () => {
     assert.equal(loader.contentLoading.value, true);
     assert.equal(loader.content.value, null);
     assert.equal(loader.contentError.value, null);
-    calls[1].resolve(jsonResponse(200, textPayload("b.txt", "fresh")));
+    const [, freshCall] = calls;
+    assert.ok(freshCall);
+    freshCall.resolve(jsonResponse(200, textPayload("b.txt", "fresh")));
     await fresh;
     assert.deepEqual(loader.content.value, textPayload("b.txt", "fresh"));
     assert.equal(loader.contentLoading.value, false);
     assert.equal(loader.contentError.value, null);
+  });
+
+  // The reason `selectFile` can call this fire-and-forget: a network-level
+  // failure resolves into `contentError` instead of rejecting. `apiCall`
+  // catches the `fetch` throw and returns `{ ok: false, status: 0 }`, so
+  // nothing escapes for a caller to have to `.catch`. Pinning that here — if
+  // the api layer ever starts rethrowing, the detached callers become
+  // unhandled-rejection sites and this test is what catches it.
+  it("a network-level fetch throw resolves into contentError, it does not reject", async () => {
+    globalThis.fetch = () => Promise.reject(new TypeError("Failed to fetch"));
+    const { content, contentLoading, contentError, loadContent } = useFileContentLoader();
+    await assert.doesNotReject(loadContent("a.txt"));
+    assert.equal(content.value, null);
+    assert.match(contentError.value ?? "", /Failed to fetch/);
+    assert.equal(contentLoading.value, false);
   });
 
   it("abortContent stops the in-flight load and clears loading", async () => {

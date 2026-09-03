@@ -1,8 +1,17 @@
 import { EVENT_TYPES } from "../../src/types/events.js";
 
+// Text the CLI injects into the conversation as a `user`-role message rather
+// than the assistant producing it — today that is the SKILL.md body it
+// synthesises after a `Skill` tool call. Kept OFF the wire protocol on purpose:
+// it is never broadcast to session subscribers, because a consumer that
+// accumulates `text` events (the bridge relay) would post injected context as
+// the assistant's reply. `handleAgentEvent` decides what it actually is.
+export const INJECTED_TEXT = "injected_text";
+
 export type AgentEvent =
   | { type: typeof EVENT_TYPES.status; message: string }
   | { type: typeof EVENT_TYPES.text; message: string }
+  | { type: typeof INJECTED_TEXT; message: string }
   | { type: typeof EVENT_TYPES.toolResult; result: unknown }
   | { type: typeof EVENT_TYPES.error; message: string }
   | {
@@ -62,10 +71,16 @@ export interface RawStreamEvent {
   event?: StreamEventDelta | { type: string };
 }
 
-export function blockToEvent(block: ClaudeContentBlock): AgentEvent | null {
+/** `role` is the role of the MESSAGE the block came from, not the block's own
+ *  kind. A text block only counts as assistant prose when the assistant wrote
+ *  it; the same block shape under a `user` message is context the CLI injected
+ *  (see `INJECTED_TEXT`). Required rather than defaulted: defaulting to
+ *  `assistant` is precisely the assumption that produced #2821, and a silent
+ *  default would let a new call site reintroduce it. */
+export function blockToEvent(block: ClaudeContentBlock, role: "assistant" | "user"): AgentEvent | null {
   if (block.type === "text" && typeof block.text === "string") {
     return {
-      type: EVENT_TYPES.text,
+      type: role === "user" ? INJECTED_TEXT : EVENT_TYPES.text,
       message: block.text,
     };
   }
@@ -106,6 +121,7 @@ function extractTextDelta(event: RawStreamEvent): string | null {
 // Filter assistant block events: when deltas already streamed the
 // text, remove text-type events to prevent duplication.
 function filterAssistantBlocks(blockEvents: AgentEvent[], deltaStreamed: boolean): AgentEvent[] {
+  // eslint-disable-next-line sonarjs/no-selector-parameter -- `deltaStreamed` is parser state, not a caller-chosen mode (the single call site passes a variable). Folding the branch back into parse() measured cognitive complexity 16 against the cap of 15.
   return deltaStreamed ? blockEvents.filter((agentEvent) => agentEvent.type !== EVENT_TYPES.text) : blockEvents;
 }
 
@@ -158,8 +174,11 @@ export function createStreamParser(): {
       return [];
     }
 
+    const role = event.type === "user" ? "user" : "assistant";
     const content = event.message?.content;
-    const blockEvents = Array.isArray(content) ? content.map(blockToEvent).filter((agentEvent): agentEvent is AgentEvent => agentEvent !== null) : [];
+    const blockEvents = Array.isArray(content)
+      ? content.map((block) => blockToEvent(block, role)).filter((agentEvent): agentEvent is AgentEvent => agentEvent !== null)
+      : [];
 
     if (event.type === "assistant") {
       const filtered = filterAssistantBlocks(blockEvents, textStreamedFromDeltas);
@@ -174,29 +193,11 @@ export function createStreamParser(): {
   return { parse };
 }
 
-// Stateless convenience — used by tests and one-off parsing.
-// For the agent loop, use createStreamParser() to get dedup.
+// Stateless convenience: one throwaway parser per event, so no dedup
+// state survives the call. The agent loop must keep a single
+// createStreamParser() across the whole turn instead — dedup works by
+// remembering what earlier events in that turn already emitted, which
+// a per-event parser can never observe.
 export function parseStreamEvent(event: RawStreamEvent): AgentEvent[] {
-  if (event.type === "result" && event.result) {
-    const events: AgentEvent[] = [{ type: EVENT_TYPES.text, message: event.result }];
-    if (event.session_id) {
-      events.push({
-        type: EVENT_TYPES.claudeSessionId,
-        id: event.session_id,
-      });
-    }
-    return events;
-  }
-
-  if (event.type !== "assistant" && event.type !== "user") {
-    return [];
-  }
-
-  const content = event.message?.content;
-  const blockEvents = Array.isArray(content) ? content.map(blockToEvent).filter((agentEvent): agentEvent is AgentEvent => agentEvent !== null) : [];
-
-  if (event.type === "assistant") {
-    return [{ type: EVENT_TYPES.status, message: "Thinking..." }, ...blockEvents];
-  }
-  return blockEvents;
+  return createStreamParser().parse(event);
 }

@@ -24,6 +24,7 @@
 // package catches up, but the launcher boots. Matches the feature's
 // "optional everywhere" design (the View-side `subscribeChanges` is optional too).
 
+// eslint-disable-next-line no-restricted-imports -- namespace import is the feature-detect described above; only `setCollectionChangePublisher` is accessed, never the restricted raw io readers
 import * as collectionPlugin from "@mulmoclaude/core/collection/server";
 import type { CollectionChangePayload } from "@mulmoclaude/core/collection/server";
 import { collectionChannel, type CollectionChannelPayload } from "../../src/config/pubsubChannels.js";
@@ -36,8 +37,23 @@ type SetPublisher = (publish: ((payload: CollectionChangePayload) => void) | nul
 /** The package's publisher setter, or null when the installed package predates
  *  it (see the module header on why this is feature-detected, not imported). */
 function resolveSetPublisher(): SetPublisher | null {
-  const candidate = (collectionPlugin as { setCollectionChangePublisher?: SetPublisher }).setCollectionChangePublisher;
+  // Typed from the workspace source, which always has the export; the runtime
+  // check is what covers an older installed package (see the module header).
+  const candidate = collectionPlugin.setCollectionChangePublisher;
   return typeof candidate === "function" ? candidate : null;
+}
+
+/** The wire payload for a change: only the keys the change actually carried.
+ *  It rides the pub/sub channel out to browser subscribers, so it holds no
+ *  record bodies and no root — an absolute path must not reach a subscriber.
+ *  Pure, and exported so it can be tested without a pubsub instance. */
+export function toChannelPayload(payload: CollectionChangePayload): CollectionChannelPayload {
+  return {
+    slug: payload.slug,
+    ...(payload.aid !== undefined ? { aid: payload.aid } : {}),
+    ...(payload.ids !== undefined ? { ids: payload.ids } : {}),
+    ...(payload.op !== undefined ? { op: payload.op } : {}),
+  };
 }
 
 /** Wire the package's change publisher to `instance`. Call once at server
@@ -49,9 +65,12 @@ export function initCollectionChangePublisher(instance: IPubSub): void {
     return;
   }
   setPublisher((payload: CollectionChangePayload) => {
-    const channelPayload: CollectionChannelPayload = { slug: payload.slug, ids: payload.ids, op: payload.op };
+    const channelPayload = toChannelPayload(payload);
     try {
-      instance.publish(collectionChannel(payload.slug), channelPayload);
+      // Scoped by the app when there is one: two shared collections that share
+      // a `cid`, and this workspace's own collection of the same name, must not
+      // publish on one channel.
+      instance.publish(collectionChannel(payload.slug, payload.aid), channelPayload);
     } catch (err) {
       // Fire-and-forget, same rationale as the file-change / accounting
       // publishers: dropping one event (a missed live refresh) is better than
@@ -62,9 +81,4 @@ export function initCollectionChangePublisher(instance: IPubSub): void {
       });
     }
   });
-}
-
-/** Detach the publisher (test teardown). No-op against an older package. */
-export function _resetCollectionChangePublisherForTesting(): void {
-  resolveSetPublisher()?.(null);
 }

@@ -20,22 +20,23 @@
 import path from "node:path";
 import { promises as fsp, constants as fsConstants, type Dirent } from "node:fs";
 import { writeFileAtomic } from "../../utils/files/atomic.js";
-import { mergeFrontmatter, parseFrontmatter, serializeWithFrontmatter } from "../../utils/markdown/frontmatter.js";
+import { ONE_DAY_MS } from "../../utils/time.js";
+import { mergeFrontmatter, parseFrontmatter, serializeWithFrontmatter } from "@mulmoclaude/markdown-utils/markdown/frontmatter";
 import { shortId } from "../../utils/id.js";
 import { workspacePath as defaultWorkspacePath } from "../workspace.js";
 import { WORKSPACE_DIRS } from "../paths.js";
 import type { WikiPageEditor, WikiWriteMeta } from "./io.js";
+import { isErrorWithCode } from "../../utils/types.js";
 
 export const SNAPSHOT_RETAIN_COUNT = 100;
 export const SNAPSHOT_RETAIN_DAYS = 180;
-const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface SnapshotPathOptions {
-  workspaceRoot?: string;
+  workspaceRoot?: string | undefined;
   /** Injectable clock for deterministic tests. */
-  now?: () => Date;
+  now?: (() => Date) | undefined;
   /** Injectable id for deterministic tests. */
-  shortId?: () => string;
+  shortId?: (() => string) | undefined;
 }
 
 /** Directory holding all snapshots for a single slug. Returned even
@@ -63,8 +64,8 @@ export interface SnapshotSummary {
   bytes: number;
   ts: string;
   editor: WikiPageEditor;
-  sessionId?: string;
-  reason?: string;
+  sessionId?: string | undefined;
+  reason?: string | undefined;
 }
 
 export interface SnapshotContent extends SnapshotSummary {
@@ -136,7 +137,7 @@ const SNAPSHOT_KEYS = ["_snapshot_ts", "_snapshot_editor", "_snapshot_session", 
 export function stripSnapshotMeta(meta: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(meta)) {
-    if ((SNAPSHOT_KEYS as readonly string[]).includes(key)) continue;
+    if (SNAPSHOT_KEYS.some((snapshotKey) => snapshotKey === key)) continue;
     out[key] = value;
   }
   return out;
@@ -164,7 +165,7 @@ async function historyDirIsSafe(dir: string): Promise<boolean> {
 }
 
 function isErrnoCode(err: unknown, code: string): boolean {
-  return typeof err === "object" && err !== null && (err as { code?: unknown }).code === code;
+  return isErrorWithCode(err) && err.code === code;
 }
 
 /** Write a snapshot file for a page that just changed. The
@@ -219,12 +220,7 @@ export async function gcSnapshots(slug: string, now: Date, opts: SnapshotPathOpt
   // lexicographically sortable because it's zero-padded ISO with
   // colons swapped. Same-millisecond writes resolve via the
   // shortId tail in `stamp` for tie-break consistency.
-  entries.sort((left, right) => {
-    if (left.filenameStamp !== right.filenameStamp) {
-      return left.filenameStamp < right.filenameStamp ? 1 : -1;
-    }
-    return left.stamp < right.stamp ? 1 : left.stamp > right.stamp ? -1 : 0;
-  });
+  entries.sort(compareSnapshotsNewestFirst);
 
   const cutoffMs = now.getTime() - SNAPSHOT_RETAIN_DAYS * ONE_DAY_MS;
 
@@ -252,6 +248,17 @@ interface SnapshotEntry {
   fileName: string;
 }
 
+// Newest-first ordering: by `filenameStamp` (zero-padded ISO, so
+// lexicographically sortable), then by the shortId-tailed `stamp` to
+// break same-millisecond ties consistently. The one ordering rule shared
+// by every snapshot listing.
+function compareSnapshotsNewestFirst(left: SnapshotEntry, right: SnapshotEntry): number {
+  if (left.filenameStamp !== right.filenameStamp) {
+    return left.filenameStamp < right.filenameStamp ? 1 : -1;
+  }
+  return left.stamp < right.stamp ? 1 : left.stamp > right.stamp ? -1 : 0;
+}
+
 async function readSnapshotEntries(dir: string): Promise<SnapshotEntry[]> {
   // Defence in depth: refuse to read if the directory itself is a
   // symlink (codex review iter-3 / iter-4 #917). See historyDirIsSafe.
@@ -272,11 +279,11 @@ async function readSnapshotEntries(dir: string): Promise<SnapshotEntry[]> {
     // GET routes (codex review iter-2 #917).
     if (!dirent.isFile()) continue;
     const { name } = dirent;
-    const match = FILENAME_RE.exec(name);
-    if (!match?.groups) continue;
+    const filenameStamp = FILENAME_RE.exec(name)?.groups?.filenameStamp;
+    if (filenameStamp === undefined) continue;
     out.push({
       stamp: name.slice(0, -".md".length),
-      filenameStamp: match.groups.filenameStamp,
+      filenameStamp,
       fileName: name,
     });
   }
@@ -326,12 +333,7 @@ function entryEditor(meta: Record<string, unknown>): WikiPageEditor {
 export async function listSnapshots(slug: string, opts: SnapshotPathOptions = {}): Promise<SnapshotSummary[]> {
   const dir = historyDir(slug, opts);
   const entries = await readSnapshotEntries(dir);
-  entries.sort((left, right) => {
-    if (left.filenameStamp !== right.filenameStamp) {
-      return left.filenameStamp < right.filenameStamp ? 1 : -1;
-    }
-    return left.stamp < right.stamp ? 1 : left.stamp > right.stamp ? -1 : 0;
-  });
+  entries.sort(compareSnapshotsNewestFirst);
 
   const summaries: SnapshotSummary[] = [];
   for (const entry of entries) {

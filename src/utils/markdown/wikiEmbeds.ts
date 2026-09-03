@@ -21,12 +21,13 @@
 // inherits the substitution automatically.
 
 import type { MarkedExtension, Tokens } from "marked";
+import { escapeHtml } from "@mulmoclaude/core/wiki";
 
 /** A handler renders one prefix's substitution HTML. Pure: no I/O,
  *  no fetches. The result is dropped straight into the rendered
  *  document, so it MUST be HTML-safe (escape user-controlled
- *  segments). Helpers like `escapeHtml` below cover the common
- *  case. */
+ *  segments). The shared `escapeHtml` from `@mulmoclaude/core/wiki`
+ *  covers the common case. */
 export interface WikiEmbedHandler {
   /** Lower-case prefix without the trailing colon (`"amazon"`,
    *  `"isbn"`, …). The tokenizer matches case-insensitively but
@@ -57,27 +58,6 @@ export function _resetWikiEmbeds(): void {
  *  doesn't need to enumerate handlers. */
 export function listWikiEmbedPrefixes(): string[] {
   return [...handlers.keys()].sort();
-}
-
-/** HTML-escape attribute / text content. Don't reach for
- *  DOMPurify here — the handlers run inside `marked.parse`'s tree
- *  at render time, before any sanitisation step the consumer
- *  applies; a single-purpose escaper keeps the bundle small. */
-export function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (char) => {
-    switch (char) {
-      case "&":
-        return "&amp;";
-      case "<":
-        return "&lt;";
-      case ">":
-        return "&gt;";
-      case '"':
-        return "&quot;";
-      default:
-        return "&#39;";
-    }
-  });
 }
 
 /** Pattern that matches one wiki-embed token. The id portion is
@@ -114,27 +94,27 @@ export const wikiEmbedExtension: MarkedExtension = {
         return idx === -1 ? undefined : idx;
       },
       tokenizer(src: string): WikiEmbedToken | undefined {
-        const match = TOKEN_PATTERN.exec(src);
-        if (!match) return undefined;
-        const prefix = match[1].toLowerCase();
-        const embedId = match[2].trim();
+        const [raw, rawPrefix, rawId] = TOKEN_PATTERN.exec(src) ?? [];
+        if (raw === undefined || rawPrefix === undefined || rawId === undefined) return undefined;
+        const prefix = rawPrefix.toLowerCase();
+        const embedId = rawId.trim();
         if (embedId.length === 0) return undefined;
         if (!handlers.has(prefix)) return undefined;
         return {
           type: "wikiEmbed",
-          raw: match[0],
+          raw,
           prefix,
           id: embedId,
         };
       },
       renderer(token): string {
-        const node = token as WikiEmbedToken;
-        const handler = handlers.get(node.prefix);
+        const { prefix, id, raw }: { prefix?: unknown; id?: unknown; raw: string } = token;
+        const handler = typeof prefix === "string" ? handlers.get(prefix) : undefined;
         // Guarded by the tokenizer (only handlers we know about
         // produce a token), but defensive — a handler unregistered
         // mid-render shouldn't crash the parser.
-        if (!handler) return escapeHtml(node.raw);
-        return handler.render(node.id);
+        if (!handler || typeof id !== "string") return escapeHtml(raw);
+        return handler.render(id);
       },
     },
   ],

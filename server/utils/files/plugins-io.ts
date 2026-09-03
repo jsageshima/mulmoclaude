@@ -15,10 +15,10 @@
 // written ledger never bricks server boot. Writes go through the
 // atomic helper, so a crashed install can't leave a corrupt file.
 
-import { existsSync } from "node:fs";
-import { mkdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { loadJsonFile, writeJsonAtomic } from "./json.js";
+import { loadJsonFile } from "./json.js";
+import { hasStringProp } from "../types.js";
 import { WORKSPACE_PATHS } from "../../workspace/paths.js";
 
 export interface LedgerEntry {
@@ -33,11 +33,8 @@ export interface LedgerEntry {
   installedAt: string;
 }
 
-const isLedgerEntry = (value: unknown): value is LedgerEntry => {
-  if (typeof value !== "object" || value === null) return false;
-  const obj = value as Record<string, unknown>;
-  return typeof obj.name === "string" && typeof obj.version === "string" && typeof obj.tgz === "string" && typeof obj.installedAt === "string";
-};
+const isLedgerEntry = (value: unknown): value is LedgerEntry =>
+  hasStringProp(value, "name") && hasStringProp(value, "version") && hasStringProp(value, "tgz") && hasStringProp(value, "installedAt");
 
 const sanitiseLedger = (raw: unknown): LedgerEntry[] => {
   if (!Array.isArray(raw)) return [];
@@ -47,14 +44,6 @@ const sanitiseLedger = (raw: unknown): LedgerEntry[] => {
 export function readLedger(): LedgerEntry[] {
   const raw = loadJsonFile<unknown>(WORKSPACE_PATHS.pluginsLedger, []);
   return sanitiseLedger(raw);
-}
-
-export async function writeLedger(entries: readonly LedgerEntry[]): Promise<void> {
-  const dir = path.dirname(WORKSPACE_PATHS.pluginsLedger);
-  if (!existsSync(dir)) {
-    await mkdir(dir, { recursive: true });
-  }
-  await writeJsonAtomic(WORKSPACE_PATHS.pluginsLedger, [...entries]);
 }
 
 /** Read a runtime-plugin asset (extracted under

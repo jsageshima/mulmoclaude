@@ -11,6 +11,7 @@ import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promi
 import path from "node:path";
 
 import { log } from "../../server/host.js";
+import { toPosixRelPath } from "../../../files/relPath.js";
 
 export const EXPORT_BASE = "data/registry-export";
 const BUNDLE_FILES = ["SKILL.md", "schema.json"] as const;
@@ -73,7 +74,13 @@ async function copyBundle(skillDir: string, outDir: string): Promise<number> {
 async function exportSeed(dataDir: string, outDir: string): Promise<{ count: number; skipped: number; warnings: string[] }> {
   let names: string[];
   try {
-    names = (await readdir(dataDir)).filter((name) => name.endsWith(".json"));
+    // Dot-prefixed files are NOT records — the same rule every other reader of
+    // a data dir applies (`io.ts#listItems`, `ontology.ts`, the store watcher,
+    // `validate.ts`), and the bundle-dir count above. Sync state lives here too
+    // (`.calendar-sync.json`), and shipping it would put the user's calendar id
+    // in a published bundle and count it toward `dataConsent` (Codex review
+    // #2853).
+    names = (await readdir(dataDir)).filter((name) => name.endsWith(".json") && !name.startsWith("."));
   } catch {
     return { count: 0, skipped: 0, warnings: [] };
   }
@@ -151,6 +158,6 @@ export async function writeCollectionExport(params: {
   const metaOut = { ...meta, ...(seed.count > 0 ? { dataConsent: true } : {}) };
   await writeFile(path.join(outDir, "meta.json"), `${JSON.stringify(metaOut, null, 2)}\n`, "utf-8");
   log.info("collections-registry", "exported collection", { slug: meta.slug, author: meta.author, seedCount: seed.count });
-  const outRel = path.relative(wsRoot, outDir).split(path.sep).join("/");
+  const outRel = toPosixRelPath(path.relative(wsRoot, outDir));
   return { ok: true, outputPath: outRel, fileCount: bundleCount + 1, seedCount: seed.count, seedSkipped: seed.skipped, warnings: seed.warnings };
 }

@@ -44,14 +44,14 @@ export interface IndexerDeps {
   // even when the summariser is unchanged — e.g. the summariser
   // prompt was edited and existing summaries are stale by design,
   // not by content.
-  force?: boolean;
+  force?: boolean | undefined;
   // Chat-index mode from `AppSettings.chatIndex` (default "off"). "off"
   // short-circuits `indexSession` before any I/O; "haiku"/"sonnet"
   // selects the model passed to the summariser. Injected from the
   // callers (turn-finish hook, backfill scheduler, manual rebuild,
   // startup force) so a single settings load happens at trigger time
   // rather than N times inside the indexer.
-  mode?: "off" | "haiku" | "sonnet";
+  mode?: "off" | "haiku" | "sonnet" | undefined;
 }
 
 // --- manifest I/O ---------------------------------------------------
@@ -69,8 +69,7 @@ export async function readManifest(workspaceRoot: string): Promise<ChatIndexMani
 
 function isManifest(raw: unknown): raw is ChatIndexManifest {
   if (!isRecord(raw)) return false;
-  const manifestRecord = raw as Record<string, unknown>;
-  return manifestRecord.version === 1 && Array.isArray(manifestRecord.entries);
+  return raw.version === 1 && Array.isArray(raw.entries);
 }
 
 // In-process mutex serializing the read-modify-write sequence on
@@ -138,27 +137,39 @@ export async function removeSessionFromIndex(workspaceRoot: string, sessionId: s
 
 // --- freshness check ------------------------------------------------
 
-// Shared parsing of `<indexDir>/<sessionId>.json` → `indexedAt` as
-// milliseconds since epoch. Returns null on any failure (file
-// missing, unreadable, JSON parse error, wrong shape, unparseable
-// timestamp) so callers can each pick their own "no entry" semantic
-// (skip vs reindex vs throttle) without duplicating the read.
-// Exported so `isFresh` / `sessionJsonlChangedSinceIndex` share one
-// canonical parse — CodeRabbit review on #1930.
-export async function readIndexedAtMs(workspaceRoot: string, sessionId: string): Promise<number | null> {
+/** One session's `<indexDir>/<sessionId>.json` as a plain record, or null when
+ *  the id is unsafe, the file is missing / unreadable, the JSON is malformed,
+ *  or it isn't an object. The single-field readers below narrow from this
+ *  rather than each repeating the read (jscpd on #2909); each keeps its own
+ *  "no entry" semantic (skip vs reindex vs throttle). */
+async function readIndexEntryRecord(workspaceRoot: string, sessionId: string): Promise<Record<string, unknown> | null> {
   const safeId = safeSessionIdOrNull(sessionId);
   if (safeId === null) return null;
   try {
     const raw = await readFile(indexEntryPathFor(workspaceRoot, safeId), "utf-8");
     const entry: unknown = JSON.parse(raw);
-    if (!isRecord(entry)) return null;
-    const { indexedAt } = entry as Record<string, unknown>;
-    if (typeof indexedAt !== "string") return null;
-    const parsed = Date.parse(indexedAt);
-    return Number.isNaN(parsed) ? null : parsed;
+    return isRecord(entry) ? entry : null;
   } catch {
     return null;
   }
+}
+
+/** One session's cached AI title, or null when it has never been indexed, or
+ *  has no usable title. Reads the per-session file rather than the manifest:
+ *  the session LIST wants every title and goes through the manifest, while a
+ *  single push needs exactly one (#2901). */
+export async function readIndexTitle(workspaceRoot: string, sessionId: string): Promise<string | null> {
+  const title = (await readIndexEntryRecord(workspaceRoot, sessionId))?.title;
+  return typeof title === "string" && title.length > 0 ? title : null;
+}
+
+// Exported so `isFresh` / `sessionJsonlChangedSinceIndex` share one
+// canonical parse — CodeRabbit review on #1930.
+export async function readIndexedAtMs(workspaceRoot: string, sessionId: string): Promise<number | null> {
+  const indexedAt = (await readIndexEntryRecord(workspaceRoot, sessionId))?.indexedAt;
+  if (typeof indexedAt !== "string") return null;
+  const parsed = Date.parse(indexedAt);
+  return Number.isNaN(parsed) ? null : parsed;
 }
 
 // A session is "fresh" when its per-session index file exists and
@@ -230,9 +241,9 @@ export function safeSessionIdOrNull(sessionId: string): string | null {
 // --- session metadata ----------------------------------------------
 
 interface SessionMeta {
-  roleId?: string;
-  startedAt?: string;
-  origin?: string;
+  roleId?: string | undefined;
+  startedAt?: string | undefined;
+  origin?: string | undefined;
 }
 
 // Origins the chat-index summarizer intentionally skips (#1944). `system`
@@ -255,11 +266,10 @@ async function readSessionMeta(workspaceRoot: string, sessionId: string): Promis
     const raw = await readFile(sessionMetaPathFor(workspaceRoot, safeId), "utf-8");
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed)) return {};
-    const metaRecord = parsed as Record<string, unknown>;
     return {
-      roleId: typeof metaRecord.roleId === "string" ? metaRecord.roleId : undefined,
-      startedAt: typeof metaRecord.startedAt === "string" ? metaRecord.startedAt : undefined,
-      origin: typeof metaRecord.origin === "string" ? metaRecord.origin : undefined,
+      roleId: typeof parsed.roleId === "string" ? parsed.roleId : undefined,
+      startedAt: typeof parsed.startedAt === "string" ? parsed.startedAt : undefined,
+      origin: typeof parsed.origin === "string" ? parsed.origin : undefined,
     };
   } catch {
     return {};

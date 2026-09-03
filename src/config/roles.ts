@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ALL_TOOL_NAMES, TOOL_NAMES, type ToolName } from "./toolNames";
+import { ALL_TOOL_NAMES, TOOL_NAMES } from "./toolNames";
 
 // `availablePlugins` accepts every literal listed in `TOOL_NAMES`.
 // Compile time: roles.ts static definitions below get typed as
@@ -25,7 +25,12 @@ import { ALL_TOOL_NAMES, TOOL_NAMES, type ToolName } from "./toolNames";
 // Frontend create/update goes through a plugin-picker UI that only
 // emits names that are loaded right now, so the lenient parse
 // doesn't weaken create-time validation.
-const toolNameEnum = z.enum(ALL_TOOL_NAMES as readonly [ToolName, ...ToolName[]]);
+// Destructured into head + tail because `z.enum` needs a non-empty tuple,
+// which a `readonly ToolName[]` alone cannot express. `textResponse` is the
+// first host literal, so the default is the head `ALL_TOOL_NAMES` already
+// carries — it only exists to keep the tuple provably non-empty.
+const [firstToolName = TOOL_NAMES.textResponse, ...otherToolNames] = ALL_TOOL_NAMES;
+const toolNameEnum = z.enum([firstToolName, ...otherToolNames]);
 const availablePluginsSchema = z
   .union([z.array(z.string()), z.array(toolNameEnum)])
   .transform((plugins) => plugins.filter((plugin) => typeof plugin === "string" && plugin.length > 0));
@@ -42,7 +47,9 @@ export const RoleSchema = z.object({
 
 export type Role = z.infer<typeof RoleSchema>;
 
-export const ROLES: Role[] = [
+// Non-empty tuple, not `Role[]`: every "no role selected yet" path falls back
+// to `ROLES[0]`, and that fallback has to be a Role rather than `Role | undefined`.
+export const ROLES: [Role, ...Role[]] = [
   {
     id: "general",
     name: "General",
@@ -73,6 +80,11 @@ export const ROLES: Role[] = [
       "Tell me about the sandbox feature of this app.",
       "What is the role of the Gemini API key in this app?",
       "How do I use the Telegram bridge to talk to MulmoClaude from my phone?",
+      // The visible entry point for the bug triage in
+      // `config/helps/error-recovery.md` § "The user says MulmoClaude is
+      // broken" (#2571). A user whose app misbehaves looks for an affordance,
+      // not for the phrasing that trips a system-prompt rule.
+      "Something about MulmoClaude is behaving oddly. Help me work out whether it's a bug or a setting.",
     ],
   },
   {
@@ -100,6 +112,7 @@ export const ROLES: Role[] = [
       // installed runtime plugins (`~/mulmoclaude/plugins/*`) are
       // added to roles via Settings → Roles.
       TOOL_NAMES.manageSpotify,
+      TOOL_NAMES.google,
     ],
     queries: [
       // Collection-creation starters moved to the Collections "New collection"
@@ -451,7 +464,3 @@ export const BUILTIN_ROLE_IDS = {
 export type BuiltInRoleId = (typeof BUILTIN_ROLE_IDS)[keyof typeof BUILTIN_ROLE_IDS];
 
 export const DEFAULT_ROLE_ID: BuiltInRoleId = BUILTIN_ROLE_IDS.general;
-
-export function getRole(roleId: string): Role {
-  return ROLES.find((role) => role.id === roleId) ?? ROLES[0];
-}

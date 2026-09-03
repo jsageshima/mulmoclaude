@@ -15,6 +15,10 @@
       </div>
     </div>
 
+    <div v-if="listError" data-testid="roles-list-error" class="px-3 py-1.5 text-xs text-red-600 bg-red-50 border-b border-red-100">
+      {{ listError }}
+    </div>
+
     <div class="flex-1 overflow-y-auto">
       <!-- New role creation panel -->
       <div v-if="creating" class="m-4 border border-blue-300 bg-blue-50 rounded-lg p-4 space-y-3">
@@ -129,7 +133,13 @@
       </div>
 
       <ul v-if="customRoles.length > 0" class="p-4 space-y-2">
-        <li v-for="role in customRoles" :key="role.id" class="rounded-lg border" :class="selectedId === role.id ? 'border-blue-400' : 'border-gray-200'">
+        <li
+          v-for="role in customRoles"
+          :key="role.id"
+          :data-testid="`role-row-${role.id}`"
+          class="rounded-lg border"
+          :class="selectedId === role.id ? 'border-blue-400' : 'border-gray-200'"
+        >
           <!-- Role header row -->
           <div
             class="flex items-center gap-3 p-3 cursor-pointer hover:bg-gray-50 rounded-lg"
@@ -172,7 +182,10 @@
                   v-model="editForm.name"
                   type="text"
                   class="w-full px-2 py-1.5 text-sm border border-gray-300 rounded focus:outline-none focus:border-blue-400"
-                  @keydown.enter="saveEdit(role.id)"
+                  @keydown="editNameEnter.onKeydown"
+                  @compositionstart="editNameEnter.onCompositionStart"
+                  @compositionend="editNameEnter.onCompositionEnd"
+                  @blur="editNameEnter.onBlur"
                 />
               </div>
               <div class="w-32">
@@ -285,6 +298,9 @@ import type { ToolResultComplete } from "gui-chat-protocol/vue";
 import { getAllPluginNames } from "../tools/index";
 import { apiGet, apiPost } from "../utils/api";
 import { API_ROUTES } from "../config/apiRoutes";
+import { useImeAwareEnter } from "../composables/useImeAwareEnter";
+import { confirmItemDelete } from "../utils/confirmDelete";
+import { parseCustomRoles, parseManageRolesResult } from "../plugins/manageRoles/roleForm";
 
 // Inlined from the former `src/plugins/manageRoles/index.ts`
 // (deleted alongside the manageRoles MCP tool — #949). RolesView
@@ -345,10 +361,20 @@ const emit = defineEmits<{ updateResult: [result: ToolResultComplete] }>();
 const appApi = useAppApi();
 
 const customRoles = ref<CustomRole[]>(props.selectedResult?.data?.customRoles ?? []);
+// Panel-level, not form-level: it reports that the LIST is stale, and the
+// form-scoped `saveError` below is only rendered inside an expanded role.
+const listError = ref("");
 
 const { refresh: refreshCustomRoles } = useFreshPluginData<CustomRole[]>({
   endpoint: () => API_ROUTES.roles.list,
-  extract: (json) => (Array.isArray(json) ? (json as CustomRole[]) : null),
+  // `extract` runs only on a 2xx JSON body, so null here means the payload
+  // itself is unreadable — worth telling the user, unlike a network failure,
+  // which never reaches this point and must not raise a banner.
+  extract: (json) => {
+    const roles = parseCustomRoles(json);
+    listError.value = roles ? "" : t("pluginManageRoles.errRefreshFailed");
+    return roles;
+  },
   apply: (data) => {
     customRoles.value = data;
   },
@@ -460,19 +486,27 @@ async function callManage(body: Record<string, unknown>): Promise<ManageResult> 
 
 async function refreshList() {
   const result = await callManage({ action: "list" });
-  if (result.success) {
-    const data = result as { data?: { customRoles?: CustomRole[] } };
-    customRoles.value = data.data?.customRoles ?? [];
-    if (props.selectedResult) {
-      emit("updateResult", {
-        ...props.selectedResult,
-        ...result,
-        uuid: props.selectedResult.uuid,
-      });
-    }
-    // Let App.vue know the dropdown needs to refresh.
-    await Promise.resolve(appApi.refreshRoles());
+  const roles = result.success ? parseManageRolesResult(result) : null;
+  if (!roles) {
+    // The reload failed or came back unreadable (a hand-edited roles file
+    // parses to null). Blanking the panel here would read as "my roles were
+    // deleted", so keep what is on screen, say so, and self-heal via the
+    // abort-coordinated GET.
+    listError.value = result.error ?? t("pluginManageRoles.errRefreshFailed");
+    void refreshCustomRoles();
+    return;
   }
+  listError.value = "";
+  customRoles.value = roles;
+  if (props.selectedResult) {
+    emit("updateResult", {
+      ...props.selectedResult,
+      ...result,
+      uuid: props.selectedResult.uuid,
+    });
+  }
+  // Let App.vue know the dropdown needs to refresh.
+  await Promise.resolve(appApi.refreshRoles());
 }
 
 function validateRoleForm(form: EditForm, excludeId: string | null): string | null {
@@ -508,6 +542,7 @@ function buildNewRole(): CustomRole {
 }
 
 async function saveNew() {
+  if (saving.value) return;
   if (newFormError.value) {
     createError.value = newFormError.value;
     return;
@@ -525,6 +560,9 @@ async function saveNew() {
 }
 
 async function saveEdit(originalId: string) {
+  // Re-entrancy guard: the Update button is disabled while saving, but the
+  // name field's Enter handler (and key auto-repeat) bypasses the button.
+  if (saving.value) return;
   if (editFormError.value) {
     saveError.value = editFormError.value;
     return;
@@ -534,7 +572,9 @@ async function saveEdit(originalId: string) {
   const role: CustomRole = {
     id: editForm.value.id.trim(),
     name: editForm.value.name.trim(),
-    icon: editForm.value.icon.trim(),
+    // Fall back to the default icon so an edit that clears the field can't
+    // persist an empty icon (create already falls back — keep them in sync).
+    icon: editForm.value.icon.trim() || "person",
     prompt: editForm.value.prompt,
     availablePlugins: editForm.value.selectedPlugins,
     queries: editForm.value.queriesText
@@ -557,6 +597,9 @@ async function saveEdit(originalId: string) {
 }
 
 async function deleteRole(roleId: string) {
+  if (saving.value) return;
+  const role = customRoles.value.find((candidate) => candidate.id === roleId);
+  if (!confirmItemDelete(t("pluginManageRoles.confirmDelete", { name: role?.name ?? roleId }))) return;
   saving.value = true;
   saveError.value = "";
   const result = await callManage({ action: "delete", roleId });
@@ -568,4 +611,11 @@ async function deleteRole(roleId: string) {
   }
   saving.value = false;
 }
+
+// IME-aware Enter for the edit-name field (see plugin manageRoles/View.vue):
+// without it, confirming a kana/hanzi conversion with Enter submits a
+// half-typed name.
+const editNameEnter = useImeAwareEnter(() => {
+  if (selectedId.value) void saveEdit(selectedId.value);
+});
 </script>

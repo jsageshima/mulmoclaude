@@ -12,7 +12,7 @@
 // `node:fs` / `node:path` / `console` / direct `fetch` are unused —
 // the gui-chat-protocol eslint preset bans them at lint time.
 
-import { definePlugin } from "gui-chat-protocol";
+import { createSerialLock, definePlugin } from "gui-chat-protocol";
 import { z } from "zod";
 import { TOOL_DEFINITION } from "./definition";
 
@@ -24,30 +24,26 @@ const isValidSlug = (raw: string): boolean => raw.length > 0 && raw.length <= 64
 const RECIPES_DIR = "recipes";
 const FRONTMATTER_OPEN = /^---\r?\n/;
 const FRONTMATTER_CLOSE = /(?:^|\r?\n)---\s*(?:\r?\n|$)/;
+const FRONTMATTER_ARRAY_ITEM = /^\s+-\s+(.*)$/;
+const FRONTMATTER_KEY_VALUE = /^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$/;
+
+// Shared field shape for the `save` and `update` members — the two
+// carry an identical record body and differ only in `kind`.
+const recipeWriteFields = {
+  slug: z.string(),
+  title: z.string(),
+  tags: z.array(z.string()).optional(),
+  servings: z.number().int().nonnegative().optional(),
+  prepTime: z.number().int().nonnegative().optional(),
+  cookTime: z.number().int().nonnegative().optional(),
+  body: z.string(),
+};
 
 const Args = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("list") }),
   z.object({ kind: z.literal("read"), slug: z.string() }),
-  z.object({
-    kind: z.literal("save"),
-    slug: z.string(),
-    title: z.string(),
-    tags: z.array(z.string()).optional(),
-    servings: z.number().int().nonnegative().optional(),
-    prepTime: z.number().int().nonnegative().optional(),
-    cookTime: z.number().int().nonnegative().optional(),
-    body: z.string(),
-  }),
-  z.object({
-    kind: z.literal("update"),
-    slug: z.string(),
-    title: z.string(),
-    tags: z.array(z.string()).optional(),
-    servings: z.number().int().nonnegative().optional(),
-    prepTime: z.number().int().nonnegative().optional(),
-    cookTime: z.number().int().nonnegative().optional(),
-    body: z.string(),
-  }),
+  z.object({ kind: z.literal("save"), ...recipeWriteFields }),
+  z.object({ kind: z.literal("update"), ...recipeWriteFields }),
   z.object({ kind: z.literal("delete"), slug: z.string() }),
 ]);
 
@@ -89,35 +85,45 @@ function serialise(recipe: Recipe): string {
 // Tiny line-by-line frontmatter reader. We only use a handful of
 // keys, all scalar except `tags`, so a YAML library would be
 // overkill (and adds a dep the plugin doesn't otherwise need).
-function parseFrontmatter(raw: string): { meta: Record<string, string | string[]>; body: string } | null {
+type FrontmatterMeta = Record<string, string | string[]>;
+
+interface FrontmatterScan {
+  meta: FrontmatterMeta;
+  /** Key whose value is the `- item` list still being filled, if any. */
+  arrayKey: string | null;
+}
+
+function scanFrontmatterLine(scan: FrontmatterScan, line: string): FrontmatterScan {
+  const [, arrayItem] = FRONTMATTER_ARRAY_ITEM.exec(line) ?? [];
+  if (arrayItem !== undefined && scan.arrayKey !== null) {
+    const openList = scan.meta[scan.arrayKey];
+    if (Array.isArray(openList)) openList.push(unquote(arrayItem));
+    return scan;
+  }
+  // Both key/value groups are mandatory, so a matched line always has
+  // them; a line that matched nothing is not a `key: value` and is skipped.
+  const [, key, valueRaw] = FRONTMATTER_KEY_VALUE.exec(line) ?? [];
+  if (key === undefined || valueRaw === undefined) return scan;
+  if (valueRaw === "") {
+    scan.meta[key] = [];
+    return { meta: scan.meta, arrayKey: key };
+  }
+  scan.meta[key] = unquote(valueRaw);
+  return { meta: scan.meta, arrayKey: null };
+}
+
+function parseFrontmatter(raw: string): { meta: FrontmatterMeta; body: string } | null {
   if (!FRONTMATTER_OPEN.test(raw)) return null;
   const afterOpen = raw.replace(FRONTMATTER_OPEN, "");
   const closeMatch = FRONTMATTER_CLOSE.exec(afterOpen);
   if (!closeMatch || closeMatch.index === undefined) return null;
   const yamlText = afterOpen.slice(0, closeMatch.index);
   const body = afterOpen.slice(closeMatch.index + closeMatch[0].length);
-  const meta: Record<string, string | string[]> = {};
-  let currentArrayKey: string | null = null;
-  for (const line of yamlText.split(/\r?\n/)) {
-    if (line.length === 0) continue;
-    const arrayItem = line.match(/^\s+-\s+(.*)$/);
-    if (arrayItem && currentArrayKey) {
-      const arr = meta[currentArrayKey];
-      if (Array.isArray(arr)) arr.push(unquote(arrayItem[1]));
-      continue;
-    }
-    const kv = line.match(/^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$/);
-    if (!kv) continue;
-    const [, key, valueRaw] = kv;
-    if (valueRaw === "") {
-      meta[key] = [];
-      currentArrayKey = key;
-    } else {
-      meta[key] = unquote(valueRaw);
-      currentArrayKey = null;
-    }
-  }
-  return { meta, body };
+  const scanned = yamlText
+    .split(/\r?\n/)
+    .filter((line) => line.length > 0)
+    .reduce(scanFrontmatterLine, { meta: {}, arrayKey: null });
+  return { meta: scanned.meta, body };
 }
 
 function unquote(value: string): string {
@@ -178,16 +184,19 @@ function summarise(recipe: Recipe): RecipeSummary {
   };
 }
 
+type WritableArgsError = { ok: false; error: "invalid_slug"; slug: string } | { ok: false; error: "missing_title" };
+
+/** Slug + title precheck shared by `save` and `update`; null when valid. */
+function validateWritableArgs(args: { slug: string; title: string }): WritableArgsError | null {
+  if (!isValidSlug(args.slug)) return { ok: false, error: "invalid_slug", slug: args.slug };
+  if (args.title.trim().length === 0) return { ok: false, error: "missing_title" };
+  return null;
+}
+
 export default definePlugin(({ pubsub, files, log }) => {
-  // Serialise read-modify-write through a per-plugin promise chain so
-  // two parallel save / update / delete calls can't race the on-disk
-  // state. Same pattern as bookmarks-plugin (#1124 review).
-  let writeLock: Promise<unknown> = Promise.resolve();
-  function withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
-    const next = writeLock.catch(() => undefined).then(fn);
-    writeLock = next.catch(() => undefined);
-    return next;
-  }
+  // Serialise read-modify-write so two parallel save / update / delete
+  // calls can't race the on-disk state.
+  const withWriteLock = createSerialLock();
 
   async function readRecipe(slug: string): Promise<Recipe | null> {
     if (!isValidSlug(slug)) return null;
@@ -238,12 +247,8 @@ export default definePlugin(({ pubsub, files, log }) => {
         }
 
         case "save": {
-          if (!isValidSlug(args.slug)) {
-            return { ok: false, error: "invalid_slug", slug: args.slug };
-          }
-          if (args.title.trim().length === 0) {
-            return { ok: false, error: "missing_title" };
-          }
+          const invalid = validateWritableArgs(args);
+          if (invalid) return invalid;
           return withWriteLock(async () => {
             if (await files.data.exists(recipePath(args.slug))) {
               return { ok: false, error: "exists", slug: args.slug };
@@ -268,12 +273,8 @@ export default definePlugin(({ pubsub, files, log }) => {
         }
 
         case "update": {
-          if (!isValidSlug(args.slug)) {
-            return { ok: false, error: "invalid_slug", slug: args.slug };
-          }
-          if (args.title.trim().length === 0) {
-            return { ok: false, error: "missing_title" };
-          }
+          const invalid = validateWritableArgs(args);
+          if (invalid) return invalid;
           return withWriteLock(async () => {
             const existing = await readRecipe(args.slug);
             if (!existing) return { ok: false, error: "not_found", slug: args.slug };

@@ -51,12 +51,15 @@
         >
           <!-- A running `kind:"agent"` worker replaces the icon with a spinner
                until the completion ping's refetch clears its run key. -->
-          <span v-if="runningActionIds.includes(action.id)" class="material-icons text-sm animate-spin">progress_activity</span>
-          <span v-else-if="action.icon" class="material-icons text-sm">{{ action.icon }}</span>
+          <span v-if="runningActionIds.includes(action.id)" class="material-symbols-outlined text-sm animate-spin">progress_activity</span>
+          <span v-else-if="action.icon" class="material-symbols-outlined text-sm">{{ action.icon }}</span>
           <span>{{ action.label }}</span>
         </button>
 
+        <!-- Edit/Delete are absent (not disabled) on a read-only dataSource
+             collection — the server would answer 405 anyway. -->
         <button
+          v-if="!readonly"
           type="button"
           class="h-8 px-2.5 rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 font-bold text-xs transition-all flex items-center gap-1"
           data-testid="collections-detail-edit"
@@ -67,6 +70,7 @@
         </button>
 
         <button
+          v-if="!readonly"
           type="button"
           class="h-8 px-2.5 rounded border border-rose-200 bg-white text-rose-600 hover:bg-rose-50 font-bold text-xs transition-all flex items-center gap-1"
           data-testid="collections-detail-remove"
@@ -292,10 +296,12 @@
               v-else-if="['string', 'email', 'number', 'date', 'datetime', 'ref', 'image', 'file'].includes(field.type)"
               :id="`collections-field-${key}`"
               v-model="editing.text[key]"
-              :type="render.inputTypeFor(field.type)"
+              :type="render.inputTypeFor(field.type, editing.text[key])"
               :step="render.stepFor(field.type)"
               :required="isFieldRequiredInUi(field)"
-              :disabled="field.primary === true && (editing.mode === 'edit' || isSingleton)"
+              :disabled="
+                (field.primary === true && (editing.mode === 'edit' || isSingleton)) || (field.type === 'datetime' && render.isServerStamped(editing.text[key]))
+              "
               class="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400 font-medium text-slate-700 transition-all"
               :data-testid="`collections-input-${key}`"
             />
@@ -350,6 +356,26 @@
               <span v-else class="text-slate-300">—</span>
             </template>
 
+            <!-- Flag state (computed boolean predicate — total, so always
+                 yes or no; never stored, nothing to edit). -->
+            <template v-else-if="field.type === 'flag'">
+              <span
+                v-if="render.deriveRecord(detailRecord)[key] === true"
+                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/40"
+                :data-testid="`collections-detail-flag-${key}`"
+              >
+                <span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
+                {{ t("common.yes") }}
+              </span>
+              <span
+                v-else
+                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-50 text-slate-400 border border-slate-200/20"
+                :data-testid="`collections-detail-flag-${key}`"
+              >
+                {{ t("common.no") }}
+              </span>
+            </template>
+
             <!-- Ref details link -->
             <a
               v-else-if="field.type === 'ref' && field.to && typeof detailRecord[key] === 'string' && detailRecord[key]"
@@ -374,6 +400,14 @@
               v-else-if="field.type === 'derived'"
               class="inline-block truncate tabular-nums font-bold text-indigo-900 bg-indigo-50/50 px-2 py-0.5 rounded border border-indigo-100/50"
               >{{ render.derivedDisplay(field, render.evaluateDerivedAgainstItem(field, String(key), detailRecord), detailRecord) }}</span
+            >
+
+            <!-- Rollup aggregate badge (cross-collection) -->
+            <span
+              v-else-if="field.type === 'rollup'"
+              class="inline-block truncate tabular-nums font-bold text-indigo-900 bg-indigo-50/50 px-2 py-0.5 rounded border border-indigo-100/50"
+              :data-testid="`collections-detail-rollup-${key}`"
+              >{{ render.rollupDisplay(field, detailRecord) }}</span
             >
 
             <!-- Sub table -->
@@ -511,9 +545,9 @@ import { computed, ref, watch } from "vue";
 import { useCollectionI18n } from "../lang";
 import CollectionBacklinksView from "./CollectionBacklinksView.vue";
 import CollectionEmbedView from "./CollectionEmbedView.vue";
-import { fieldVisible, resolveEnumColor, emptyRow } from "@mulmoclaude/core/collection";
-import { collectionUi } from "../uiContext";
-import { activateRefLink, activatePathLink } from "../refLink";
+import { COMPUTED_TYPES, fieldVisible, resolveEnumColor, emptyRow } from "@mulmoclaude/core/collection";
+import { useCollectionUi } from "../scopedUi";
+import { useRefLinkActivators } from "../refLink";
 import type { CollectionRendering } from "../useCollectionRendering";
 import type {
   CollectionAction,
@@ -524,10 +558,14 @@ import type {
   TableRowDraft,
 } from "@mulmoclaude/core/collection";
 
+// Link activation resolves the binding at click time, so a scoped card's plain
+// clicks navigate in the card's project — like the `href` beside them.
+const { activateRefLink, activatePathLink } = useRefLinkActivators();
+
 // The UI binding: ref/file navigation (router-optional) + the host's raw-file
 // `imageSrc`. `resolveImageSrc` keeps its local name so the template's `:src` is
 // unchanged.
-const cui = collectionUi();
+const cui = useCollectionUi();
 const resolveImageSrc = cui.imageSrc;
 
 const props = defineProps<{
@@ -548,6 +586,9 @@ const props = defineProps<{
   liveDerived: CollectionItem | null;
   viewTitle: string;
   isSingleton: boolean;
+  /** Read-only (dataSource) collection: hide the Edit/Delete buttons —
+   *  the record can only change by editing the external data file. */
+  readonly?: boolean;
   /** Shared rendering/derivation helpers + ref/embed caches. */
   render: CollectionRendering;
   locale: string;
@@ -632,13 +673,12 @@ const rootTestid = computed<string>(() => {
   return editing.value.mode === "create" ? "collections-create" : "collections-edit";
 });
 
-/** Whether a field gets an editable control in edit mode. Toggle (a
- *  projection of an enum that has its own input), derived (computed),
- *  embed (a foreign record), and backlinks (reverse refs owned by OTHER
- *  records) stay read-only in both modes, so the cell geometry never
+/** Whether a field gets an editable control in edit mode. The computed /
+ *  projected kinds (COMPUTED_TYPES: derived, embed, backlinks, rollup,
+ *  toggle) stay read-only in both modes, so the cell geometry never
  *  changes on the view↔edit toggle. */
 function isEditableType(type: FieldSpec["type"]): boolean {
-  return type !== "toggle" && type !== "derived" && type !== "embed" && type !== "backlinks";
+  return !COMPUTED_TYPES.has(type);
 }
 
 /** Wide field types span the full grid width in BOTH modes — keeping

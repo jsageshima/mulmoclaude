@@ -29,6 +29,7 @@ import path from "node:path";
 import { getCurrentToken } from "../../api/auth/token.js";
 import { errorMessage } from "../../utils/errors.js";
 import { makeUuid } from "../../utils/id.js";
+import { isRecord } from "../../utils/types.js";
 import { API_ROUTES } from "../../../src/config/apiRoutes.js";
 import { EVENT_TYPES } from "../../../src/types/events.js";
 import { WORKSPACE_DIRS } from "../../workspace/paths.js";
@@ -54,18 +55,18 @@ export interface FakeResponse {
   /** Tool calls emitted before the text block. Default generator
    *  never emits any — tests that want tool events drive them
    *  through `setFakeResponse()`. */
-  toolCalls?: readonly FakeToolCall[];
+  toolCalls?: readonly FakeToolCall[] | undefined;
   /** Assistant text. Omit to skip the text event entirely. */
-  text?: string;
+  text?: string | undefined;
   /** When set, emit a single `error` AgentEvent with this message
    *  and stop — mirrors what the claude-code backend does when the
    *  CLI exits non-zero (`readAgentEvents`). Tool calls / text that
    *  would otherwise follow are suppressed. */
-  error?: string;
+  error?: string | undefined;
   /** Emit the `tool_call` for each `toolCalls` entry but NOT the
    *  paired `tool_call_result` — simulates a truncated / partial
    *  stream where the model died mid tool round-trip. */
-  omitToolResult?: boolean;
+  omitToolResult?: boolean | undefined;
 }
 
 export type FakeResponseFn = (input: AgentInput) => FakeResponse | Promise<FakeResponse>;
@@ -99,9 +100,9 @@ async function defaultResponse(input: AgentInput): Promise<FakeResponse> {
   // arguments (e.g. the collection Chat button seeds
   // `/<slug> <message>`). Only the skill name drives the seeded
   // reply — any args are for the real LLM and are ignored here.
-  const slashMatch = input.message.trim().match(/^\/([a-z0-9][a-z0-9-]*)(?:\s|$)/i);
-  if (slashMatch) {
-    const skillReply = await replyFromSeededSkill(input.workspacePath, slashMatch[1]);
+  const skillName = input.message.trim().match(/^\/([a-z0-9][a-z0-9-]*)(?:\s|$)/i)?.[1];
+  if (skillName !== undefined) {
+    const skillReply = await replyFromSeededSkill(input.workspacePath, skillName);
     if (skillReply !== null) return { text: skillReply };
   }
 
@@ -242,7 +243,8 @@ async function dispatchToPlugin(call: FakeToolCall, port: number, chatSessionId:
       const errBody = await response.text();
       return JSON.stringify({ error: `plugin ${call.toolName} returned ${response.status}: ${errBody.slice(0, 200)}` });
     }
-    const envelope = ((await response.json()) ?? {}) as PluginEnvelope;
+    const parsed: unknown = await response.json();
+    const envelope: PluginEnvelope = isRecord(parsed) ? parsed : {};
     if (envelope.data !== undefined) {
       // Query key is `session`, not `chatSessionId` — matches the
       // `getSessionQuery(req)` reader and what the MCP bridge's
@@ -291,8 +293,8 @@ async function replyFromSeededSkill(workspacePath: string, slug: string): Promis
   }
   // Line-by-line scan to avoid backtracking surprises.
   for (const line of body.split(/\r?\n/)) {
-    const match = line.match(/respond with this exact line(?: and nothing else)?:\s*(.+)/i);
-    if (match) return match[1].trim();
+    const exactLine = line.match(/respond with this exact line(?: and nothing else)?:\s*(.+)/i)?.[1];
+    if (exactLine !== undefined) return exactLine.trim();
   }
   return null;
 }

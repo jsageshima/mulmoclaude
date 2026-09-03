@@ -249,7 +249,9 @@ test("initScheduler registers system tasks with the task-manager and exposes the
     assert.deepEqual(registered, ["system:journal"]);
     const states = getSchedulerTasks();
     assert.equal(states.length, 1);
-    assert.equal(states[0].id, "system:journal");
+    const [journalState] = states;
+    assert.ok(journalState);
+    assert.equal(journalState.id, "system:journal");
     // state.json directory was created under the injected workspace root.
     assert.ok(existsSync(path.join(root, "config", "scheduler")));
   } finally {
@@ -328,8 +330,10 @@ test("recordExternalRun persists state + a log entry, readable via getSchedulerT
 
     const logs = await getSchedulerLogs({ taskId: "skill.news-filter" });
     assert.equal(logs.length, 1);
-    assert.equal(logs[0].trigger, "scheduled");
-    assert.equal(logs[0].chatSessionId, "chat-123");
+    const [scheduledLog] = logs;
+    assert.ok(scheduledLog);
+    assert.equal(scheduledLog.trigger, "scheduled");
+    assert.equal(scheduledLog.chatSessionId, "chat-123");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -355,10 +359,81 @@ test("recordExternalRun records a failed dispatch as an error run", async () => 
     assert.equal(state.lastRunResult, "error");
     assert.equal(state.lastErrorMessage, "too many background sessions");
     assert.equal(state.consecutiveFailures, 1);
-    const logs = await getSchedulerLogs({ taskId: "user.abc" });
-    assert.equal(logs[0].result, "error");
-    assert.equal(logs[0].errorMessage, "too many background sessions");
+    const [errorLog] = await getSchedulerLogs({ taskId: "user.abc" });
+    assert.ok(errorLog);
+    assert.equal(errorLog.result, "error");
+    assert.equal(errorLog.errorMessage, "too many background sessions");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+// `makeGuardedTick` has a `finally` but no `catch`, so a tick that rejects
+// propagates. Awaiting `tick()` hands that to the caller, which is fine — but
+// `start()` drives the same function from `setInterval`, where a rejection has
+// nowhere to go and the host turns it into a process exit. One bad tick used to
+// be able to take the server down; this pins that it no longer can, and that
+// the interval keeps firing afterwards.
+test("start(): a rejected tick is logged and later ticks keep running", async () => {
+  const errors: string[] = [];
+  let nowCalls = 0;
+  const manager = createTaskManager({
+    tickMs: 5,
+    log: { info: () => {}, warn: () => {}, error: (message) => errors.push(message) },
+    // `runTick` calls `now()` first thing, so throwing here rejects the tick
+    // itself rather than an individual task (those are caught per-task).
+    now: () => {
+      nowCalls += 1;
+      throw new Error("clock exploded");
+    },
+  });
+
+  manager.start();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  manager.stop();
+
+  assert.ok(nowCalls >= 2, `interval stopped after the first rejection (${nowCalls} tick(s))`);
+  assert.ok(errors.includes("tick failed"), `expected a "tick failed" log, got ${JSON.stringify(errors)}`);
+});
+
+// A daily task whose `time` isn't "HH:MM" is never due — safe, but until
+// #2765 it was also completely silent: no log, no error, and `registerTask`
+// accepted it. "The task I scheduled has never run once" is the worst
+// failure mode to have to debug from nothing. The manager now says so; it
+// still registers the task, because throwing would turn a consumer's
+// long-dead task into a boot crash.
+test("a daily task with a malformed time is reported, not silently dead (#2765)", async () => {
+  const errors: { message: string; data?: unknown }[] = [];
+  const manager = createTaskManager({
+    tickMs: 60_000,
+    now: () => new Date(Date.UTC(2026, 0, 1, 9, 0, 0)),
+    log: { info: () => {}, warn: () => {}, error: (message, data) => errors.push({ message, data }) },
+  });
+
+  const ran: string[] = [];
+  manager.registerTask({ id: "typo", schedule: { type: SCHEDULE_TYPES.daily, time: "9" }, run: async () => void ran.push("typo") });
+
+  assert.equal(errors.length, 1, "registering a malformed daily time must report it");
+  assert.match(errors[0]?.message ?? "", /never run|never fire/i);
+  assert.deepEqual(errors[0]?.data, { id: "typo", time: "9" });
+
+  // Behaviour is unchanged: still registered, still never due.
+  await manager.tick();
+  assert.deepEqual(ran, [], "a malformed daily time must stay never-due");
+});
+
+test("updateSchedule reports a malformed daily time too (#2765)", () => {
+  const errors: unknown[] = [];
+  const manager = createTaskManager({
+    tickMs: 60_000,
+    now: () => new Date(Date.UTC(2026, 0, 1, 9, 0, 0)),
+    log: { info: () => {}, warn: () => {}, error: (_message, data) => errors.push(data) },
+  });
+  manager.registerTask({ id: "ok", schedule: { type: SCHEDULE_TYPES.daily, time: "09:00" }, run: async () => {} });
+  assert.deepEqual(errors, [], "a well-formed time must not be reported");
+
+  // The override path (`applyScheduleOverride`) reaches this at run time, so
+  // checking only at registration would miss a bad value applied later.
+  manager.updateSchedule("ok", { type: SCHEDULE_TYPES.daily, time: "0900" });
+  assert.deepEqual(errors, [{ id: "ok", time: "0900" }]);
 });

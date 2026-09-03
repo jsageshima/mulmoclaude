@@ -15,6 +15,7 @@
 // (enforced by `test/accounting/test_snapshotCache.ts`).
 
 import { randomUUID } from "node:crypto";
+import { isUnknownArray } from "@mulmoclaude/common";
 
 import {
   appendJournal,
@@ -33,9 +34,9 @@ import {
   writeAccounts,
   writeConfig,
 } from "./io.js";
-import { findActiveOpening, validateOpening } from "./openingBalances.js";
-import { normalizeStoredAccount } from "./accountNormalize.js";
-import { isValidCalendarDate, localDateString, makeEntry, makeVoidEntries, validateEntry, voidedIdSet } from "./journal.js";
+import { findActiveOpening, parseOpening } from "./openingBalances.js";
+import { normalizeStoredAccount, parseAccountInput } from "./accountNormalize.js";
+import { isValidCalendarDate, localDateString, makeEntry, makeVoidEntries, parseEntry, voidedIdSet, type ParsedEntry } from "./journal.js";
 import { aggregateBalances, buildBalanceSheet, buildLedger, buildProfitLoss } from "./report.js";
 import {
   bucketize,
@@ -61,7 +62,8 @@ import {
   resolveFiscalYearEnd,
   type FiscalYearEnd,
 } from "../shared";
-import type { Account, AccountingConfig, BookSummary, JournalEntry, JournalLine, ReportPeriod } from "./types.js";
+import type { AccountingConfig } from "./types.js";
+import type { Account, AccountType, BookSummary, JournalEntry, ReportPeriod } from "../shared/types.js";
 
 export class AccountingError extends Error {
   constructor(
@@ -179,26 +181,28 @@ function coerceFiscalYearEndInput(raw: unknown): FiscalYearEnd | undefined {
   return month;
 }
 
-/** Boundary checks shared by updateBook (name / country only —
- *  fiscalYearEnd is coerced + validated separately via
- *  `coerceFiscalYearEndInput`). Throws on the first failure so the
- *  surrounding function stays under the cognitive-complexity threshold;
- *  each rule is also unit-testable independently via the service entry
- *  point. */
-function validateUpdateBookInput(input: { name?: string; country?: string }): void {
+/** Boundary checks for updateBook (name / country only — fiscalYearEnd is
+ *  coerced + validated separately via `coerceFiscalYearEndInput`). Throws on
+ *  the first failure so the surrounding function stays under the
+ *  cognitive-complexity threshold, and hands back the country to persist:
+ *  `undefined` = the field was omitted, `""` = explicit clear. */
+function parseUpdateBookInput(input: { name?: string | undefined; country?: string | undefined }): SupportedCountryCode | "" | undefined {
   if (input.name !== undefined && (typeof input.name !== "string" || input.name.trim() === "")) {
     throw new AccountingError(400, "name must be a non-empty string when supplied");
   }
+  const { country } = input;
   // Empty string is the explicit "clear the field" sentinel from the
   // settings UI; anything else has to land in the curated list, same
   // contract as createBook.
-  if (input.country !== undefined && input.country !== "" && !isSupportedCountryCode(input.country)) {
-    throw unsupportedCountryError(input.country);
+  if (country === undefined || country === "") return country;
+  if (!isSupportedCountryCode(country)) {
+    throw unsupportedCountryError(country);
   }
+  return country;
 }
 
 export async function createBook(
-  input: { id?: string; name: string; currency?: string; country?: string; fiscalYearEnd?: unknown },
+  input: { id?: string | undefined; name: string; currency?: string | undefined; country?: string | undefined; fiscalYearEnd?: unknown },
   workspaceRoot?: string,
 ): Promise<{ book: BookSummary }> {
   if (typeof input.name !== "string" || input.name.trim() === "") {
@@ -208,8 +212,9 @@ export async function createBook(
   // the UI dropdown, the role prompt's per-jurisdiction guidance, and
   // the on-disk JSON in sync. A typo from the LLM or an untrusted
   // client is rejected here rather than silently persisted.
-  if (input.country !== undefined && !isSupportedCountryCode(input.country)) {
-    throw unsupportedCountryError(input.country);
+  const { country } = input;
+  if (country !== undefined && !isSupportedCountryCode(country)) {
+    throw unsupportedCountryError(country);
   }
   const fiscalYearEnd = coerceFiscalYearEndInput(input.fiscalYearEnd) ?? DEFAULT_FISCAL_YEAR_END;
   const config = await loadOrInitConfig(workspaceRoot);
@@ -235,8 +240,7 @@ export async function createBook(
     id: bookId,
     name: input.name,
     currency: input.currency ?? DEFAULT_CURRENCY,
-    // Narrowed by the isSupportedCountryCode check above.
-    ...(input.country ? { country: input.country as SupportedCountryCode } : {}),
+    ...(country ? { country } : {}),
     fiscalYearEnd,
     createdAt: new Date().toISOString(),
   };
@@ -244,12 +248,12 @@ export async function createBook(
   await writeAccounts(bookId, [...DEFAULT_ACCOUNTS], workspaceRoot);
   const nextConfig: AccountingConfig = { books: [...config.books, book] };
   await writeConfig(nextConfig, workspaceRoot);
-  publishBooksChanged();
+  publishBooksChanged(workspaceRoot);
   return { book };
 }
 
 export async function updateBook(
-  input: { bookId: string; name?: string; country?: string; fiscalYearEnd?: unknown },
+  input: { bookId: string; name?: string | undefined; country?: string | undefined; fiscalYearEnd?: unknown },
   workspaceRoot?: string,
 ): Promise<{ book: BookSummary }> {
   const config = await loadOrInitConfig(workspaceRoot);
@@ -257,7 +261,7 @@ export async function updateBook(
   if (!target) {
     throw new AccountingError(404, `book ${JSON.stringify(input.bookId)} not found`);
   }
-  validateUpdateBookInput(input);
+  const country = parseUpdateBookInput(input);
   // Coerce + validate up front so a malformed value 400s before any
   // write (undefined = the field was omitted → leave it untouched).
   const fiscalYearEnd = coerceFiscalYearEndInput(input.fiscalYearEnd);
@@ -269,17 +273,17 @@ export async function updateBook(
   const next: BookSummary = {
     ...target,
     ...(input.name !== undefined ? { name: input.name } : {}),
-    ...(input.country !== undefined && input.country !== "" ? { country: input.country as SupportedCountryCode } : {}),
+    ...(country ? { country } : {}),
     ...(fiscalYearEnd !== undefined ? { fiscalYearEnd } : {}),
   };
   // Strip an explicitly-cleared country so the JSON file stays clean
   // (matches the createBook policy of omitting the field when unset).
-  if (input.country === "") delete next.country;
+  if (country === "") delete next.country;
   const nextConfig: AccountingConfig = {
     books: config.books.map((book) => (book.id === input.bookId ? next : book)),
   };
   await writeConfig(nextConfig, workspaceRoot);
-  publishBooksChanged();
+  publishBooksChanged(workspaceRoot);
   return { book: next };
 }
 
@@ -298,12 +302,12 @@ export async function deleteBook(
   // Stop any in-flight rebuild before removing the directory; otherwise
   // writeSnapshot could re-create the tree via mkdir-recursive after
   // we delete it, leaving an orphaned book folder on disk.
-  cancelRebuild(input.bookId);
-  await awaitRebuildIdle(input.bookId);
+  cancelRebuild(input.bookId, workspaceRoot);
+  await awaitRebuildIdle(input.bookId, workspaceRoot);
   await removeBookDir(input.bookId, workspaceRoot);
   const remaining = config.books.filter((book) => book.id !== input.bookId);
   await writeConfig({ books: remaining }, workspaceRoot);
-  publishBooksChanged();
+  publishBooksChanged(workspaceRoot);
   // Capture the name BEFORE the splice so the LLM-facing message
   // can reference the human-readable book the user just deleted.
   return { deletedBookId: input.bookId, deletedBookName: target.name };
@@ -311,84 +315,96 @@ export async function deleteBook(
 
 // ── accounts ───────────────────────────────────────────────────────
 
-export async function listAccounts(input: { bookId?: string }, workspaceRoot?: string): Promise<{ bookId: string; accounts: Account[] }> {
+export async function listAccounts(input: { bookId?: string | undefined }, workspaceRoot?: string): Promise<{ bookId: string; accounts: Account[] }> {
   const config = await loadOrInitConfig(workspaceRoot);
   const bookId = resolveBookId(config, input.bookId);
   return { bookId, accounts: await readAccounts(bookId, workspaceRoot) };
 }
 
+/** Parse the caller's account, then apply the one rule the chart owns
+ *  rather than the record: codes starting with `_` are reserved for the
+ *  synthetic rows the report layer injects (e.g. `_currentEarnings` in
+ *  the Equity section). A user account there would either duplicate a
+ *  B/S row or hide a real account behind the synthetic label. */
+function parseUpsertAccount(raw: unknown): Account {
+  const parsed = parseAccountInput(raw);
+  if (!parsed.ok) throw new AccountingError(400, parsed.message);
+  if (parsed.account.code.startsWith("_")) {
+    throw new AccountingError(
+      400,
+      `account code ${JSON.stringify(parsed.account.code)} is reserved (codes starting with _ are used for synthetic report rows)`,
+    );
+  }
+  return parsed.account;
+}
+
+/** Insert or replace the account in the chart. The whitelist +
+ *  active-flag policy lives in normalizeStoredAccount (see
+ *  ./accountNormalize.ts) so it stays unit-testable in isolation.
+ *  `previousType` is null for a new code — callers use it to decide
+ *  whether aggregation across periods just changed meaning. */
+function applyAccount(accounts: readonly Account[], account: Account): { next: Account[]; previousType: AccountType | null } {
+  const existingIdx = accounts.findIndex((stored) => stored.code === account.code);
+  const existing = existingIdx >= 0 ? accounts[existingIdx] : undefined;
+  const stored = normalizeStoredAccount(account, existing);
+  const next = [...accounts];
+  if (existingIdx >= 0) next[existingIdx] = stored;
+  else next.push(stored);
+  // `existing ? … : null`, not `existing?.type ?? null`: a book written
+  // before the account payload was parsed can hold a record whose `type`
+  // is missing, and collapsing that into "no previous type" would skip
+  // the invalidation below on the very upsert that repairs it.
+  return { next, previousType: existing ? existing.type : null };
+}
+
 export async function upsertAccount(
-  input: { bookId?: string; account: Account },
+  input: { bookId?: string | undefined; account: unknown },
   workspaceRoot?: string,
 ): Promise<{ bookId: string; account: Account; accounts: Account[] }> {
   const config = await loadOrInitConfig(workspaceRoot);
   const bookId = resolveBookId(config, input.bookId);
-  // Account codes starting with `_` are reserved for synthetic
-  // rows that the report layer injects (e.g. the
-  // `_currentEarnings` row added to the Equity section by
-  // buildBalanceSheet). Forbid user accounts in that namespace so
-  // a B/S can't display two rows with the same code or
-  // accidentally lose a real account behind the synthetic label.
-  if (typeof input.account?.code !== "string" || input.account.code.length === 0) {
-    throw new AccountingError(400, "account code is required");
-  }
-  if (input.account.code.startsWith("_")) {
-    throw new AccountingError(400, `account code ${JSON.stringify(input.account.code)} is reserved (codes starting with _ are used for synthetic report rows)`);
-  }
-  const accounts = await readAccounts(bookId, workspaceRoot);
-  const existingIdx = accounts.findIndex((account) => account.code === input.account.code);
-  const next = [...accounts];
-  const oldType = existingIdx >= 0 ? accounts[existingIdx].type : null;
-  // Whitelist + active-flag policy lives in normalizeStoredAccount
-  // (see ./accountNormalize.ts) so the rules are unit-testable in
-  // isolation and this service function stays focused on the
-  // file-IO + snapshot-invalidation orchestration.
-  const stored = normalizeStoredAccount(input.account, existingIdx >= 0 ? accounts[existingIdx] : undefined);
-  if (existingIdx >= 0) {
-    next[existingIdx] = stored;
-  } else {
-    next.push(stored);
-  }
+  const account = parseUpsertAccount(input.account);
+  const { next, previousType } = applyAccount(await readAccounts(bookId, workspaceRoot), account);
   await writeAccounts(bookId, next, workspaceRoot);
   // Type changes affect aggregation across periods — drop every
   // snapshot to be safe. Pure name / note changes don't, but
   // distinguishing isn't worth the complexity.
-  if (oldType !== null && oldType !== input.account.type) {
+  if (previousType !== null && previousType !== account.type) {
     scheduleRebuild(bookId, "0000-00", workspaceRoot);
     await invalidateAllSnapshots(bookId, workspaceRoot);
   }
-  publishBookChange(bookId, { kind: ACCOUNTING_BOOK_EVENT_KINDS.accounts });
-  return { bookId, account: { ...input.account }, accounts: next };
+  publishBookChange(bookId, { kind: ACCOUNTING_BOOK_EVENT_KINDS.accounts }, workspaceRoot);
+  return { bookId, account, accounts: next };
 }
 
 // ── journal entries ────────────────────────────────────────────────
-
-export interface AddEntriesItem {
-  date: string;
-  lines: JournalLine[];
-  memo?: string;
-  replacesEntryId?: string;
-}
 
 interface BatchValidationFailure {
   index: number;
   errors: unknown;
 }
 
-// All-or-nothing validation: collect failures across every entry
-// so the whole batch can be rejected before any write touches disk
-// (a half-applied batch can never end up persisted).
-function collectBatchValidationFailures(items: readonly AddEntriesItem[], accounts: readonly Account[]): BatchValidationFailure[] {
-  const failures: BatchValidationFailure[] = [];
-  for (let idx = 0; idx < items.length; idx++) {
-    const item = items[idx];
-    const validation = validateEntry({ date: item.date, lines: item.lines, accounts });
-    if (!validation.ok) failures.push({ index: idx, errors: validation.errors });
-  }
-  return failures;
+interface BatchParseResult {
+  failures: BatchValidationFailure[];
+  items: ParsedEntry[];
 }
 
-function buildBatchEntries(items: readonly AddEntriesItem[]): JournalEntry[] {
+// All-or-nothing parse: collect failures across every entry so the
+// whole batch can be rejected before any write touches disk (a
+// half-applied batch can never end up persisted). The parsed items
+// ride along so the build step gets a shape something checked.
+function parseBatchEntries(items: readonly unknown[], accounts: readonly Account[]): BatchParseResult {
+  const failures: BatchValidationFailure[] = [];
+  const parsed: ParsedEntry[] = [];
+  items.forEach((item, index) => {
+    const result = parseEntry(item, accounts);
+    if (result.ok) parsed.push(result.entry);
+    else failures.push({ index, errors: result.errors });
+  });
+  return { failures, items: parsed };
+}
+
+function buildBatchEntries(items: readonly ParsedEntry[]): JournalEntry[] {
   return items.map((item) => makeEntry({ date: item.date, lines: item.lines, memo: item.memo, kind: "normal", replacesEntryId: item.replacesEntryId }));
 }
 
@@ -396,23 +412,25 @@ function buildBatchEntries(items: readonly AddEntriesItem[]): JournalEntry[] {
 // batch — invalidating from that point covers every later month a
 // single-entry call would have invalidated individually, while
 // collapsing the rebuild + publish work into one round.
+// Seedless `reduce` is safe here: the sole caller (addEntries) throws on an
+// empty batch, and parseBatchEntries returns one item per input entry.
 function earliestPeriodOf(entries: readonly JournalEntry[]): string {
   return entries.map((entry) => periodFromDate(entry.date)).reduce((min, period) => (period < min ? period : min));
 }
 
 export async function addEntries(
-  input: { bookId?: string; entries: AddEntriesItem[] },
+  input: { bookId?: string | undefined; entries: unknown },
   workspaceRoot?: string,
 ): Promise<{ bookId: string; entries: JournalEntry[] }> {
   const config = await loadOrInitConfig(workspaceRoot);
   const bookId = resolveBookId(config, input.bookId);
-  if (!Array.isArray(input.entries) || input.entries.length === 0) {
+  if (!isUnknownArray(input.entries) || input.entries.length === 0) {
     throw new AccountingError(400, "addEntries: entries must be a non-empty array");
   }
   const accounts = await readAccounts(bookId, workspaceRoot);
-  const failures = collectBatchValidationFailures(input.entries, accounts);
+  const { failures, items } = parseBatchEntries(input.entries, accounts);
   if (failures.length > 0) throw new AccountingError(400, "invalid journal entries", failures);
-  const built = buildBatchEntries(input.entries);
+  const built = buildBatchEntries(items);
   // Two-phase batched write: stage every affected month's full new
   // content, then commit all renames at the end. Same-period
   // batches are fully atomic; multi-period failure window is
@@ -424,7 +442,7 @@ export async function addEntries(
   // new pending mark before our invalidate races with its write.
   scheduleRebuild(bookId, earliestPeriod, workspaceRoot);
   await invalidateSnapshotsFrom(bookId, earliestPeriod, workspaceRoot);
-  publishBookChange(bookId, { kind: ACCOUNTING_BOOK_EVENT_KINDS.journal, period: earliestPeriod });
+  publishBookChange(bookId, { kind: ACCOUNTING_BOOK_EVENT_KINDS.journal, period: earliestPeriod }, workspaceRoot);
   return { bookId, entries: built };
 }
 
@@ -439,7 +457,7 @@ async function findEntryById(bookId: string, entryId: string, workspaceRoot?: st
 }
 
 export async function voidEntry(
-  input: { bookId?: string; entryId: string; reason?: string; voidDate?: string },
+  input: { bookId?: string | undefined; entryId: string; reason?: string | undefined; voidDate?: string | undefined },
   workspaceRoot?: string,
 ): Promise<{ bookId: string; reverseEntry: JournalEntry; markerEntry: JournalEntry }> {
   const config = await loadOrInitConfig(workspaceRoot);
@@ -457,15 +475,15 @@ export async function voidEntry(
   const fromPeriod = target.date < voidDate ? periodFromDate(target.date) : periodFromDate(voidDate);
   scheduleRebuild(bookId, fromPeriod, workspaceRoot);
   await invalidateSnapshotsFrom(bookId, fromPeriod, workspaceRoot);
-  publishBookChange(bookId, { kind: ACCOUNTING_BOOK_EVENT_KINDS.journal, period: fromPeriod });
+  publishBookChange(bookId, { kind: ACCOUNTING_BOOK_EVENT_KINDS.journal, period: fromPeriod }, workspaceRoot);
   return { bookId, reverseEntry: reverse, markerEntry: marker };
 }
 
 interface ListEntriesInput {
-  bookId?: string;
-  from?: string;
-  to?: string;
-  accountCode?: string;
+  bookId?: string | undefined;
+  from?: string | undefined;
+  to?: string | undefined;
+  accountCode?: string | undefined;
 }
 
 function entryMatchesFilters(entry: JournalEntry, input: ListEntriesInput): boolean {
@@ -502,7 +520,10 @@ export async function listEntries(
 
 // ── opening balances ───────────────────────────────────────────────
 
-export async function getOpeningBalances(input: { bookId?: string }, workspaceRoot?: string): Promise<{ bookId: string; opening: JournalEntry | null }> {
+export async function getOpeningBalances(
+  input: { bookId?: string | undefined },
+  workspaceRoot?: string,
+): Promise<{ bookId: string; opening: JournalEntry | null }> {
   const config = await loadOrInitConfig(workspaceRoot);
   const bookId = resolveBookId(config, input.bookId);
   const all = await readAllEntries(bookId, workspaceRoot);
@@ -510,21 +531,21 @@ export async function getOpeningBalances(input: { bookId?: string }, workspaceRo
 }
 
 export async function setOpeningBalances(
-  input: { bookId?: string; asOfDate: string; lines: JournalLine[]; memo?: string },
+  input: { bookId?: string | undefined; asOfDate: string; lines: unknown; memo?: string | undefined },
   workspaceRoot?: string,
 ): Promise<{ bookId: string; openingEntry: JournalEntry; replacedExisting: boolean }> {
   const config = await loadOrInitConfig(workspaceRoot);
   const bookId = resolveBookId(config, input.bookId);
   const accounts = await readAccounts(bookId, workspaceRoot);
   const all = await readAllEntries(bookId, workspaceRoot);
-  const validation = validateOpening({
+  const parsed = parseOpening({
     asOfDate: input.asOfDate,
     lines: input.lines,
     accounts,
     existingEntries: all,
   });
-  if (!validation.ok) {
-    throw new AccountingError(400, "invalid opening balances", validation.errors);
+  if (!parsed.ok) {
+    throw new AccountingError(400, "invalid opening balances", parsed.errors);
   }
   // Replace-mode: void any existing active opening so the new one
   // is unambiguous. The marker is dated today (when the void
@@ -538,14 +559,14 @@ export async function setOpeningBalances(
   }
   const opening = makeEntry({
     date: input.asOfDate,
-    lines: input.lines,
+    lines: parsed.lines,
     memo: input.memo ?? "Opening balances",
     kind: "opening",
   });
   await appendJournal(bookId, opening, workspaceRoot);
   scheduleRebuild(bookId, "0000-00", workspaceRoot);
   await invalidateAllSnapshots(bookId, workspaceRoot);
-  publishBookChange(bookId, { kind: ACCOUNTING_BOOK_EVENT_KINDS.opening });
+  publishBookChange(bookId, { kind: ACCOUNTING_BOOK_EVENT_KINDS.opening }, workspaceRoot);
   return { bookId, openingEntry: opening, replacedExisting: existing !== null };
 }
 
@@ -553,7 +574,7 @@ export async function setOpeningBalances(
 
 function endDateOfPeriod(period: ReportPeriod): string {
   if (period.kind === "month") {
-    const [year, month] = period.period.split("-").map((segment) => parseInt(segment, 10));
+    const [year = Number.NaN, month = Number.NaN] = period.period.split("-").map((segment) => parseInt(segment, 10));
     const last = new Date(Date.UTC(year, month, 0)).getUTCDate();
     return `${period.period}-${String(last).padStart(2, "0")}`;
   }
@@ -561,7 +582,7 @@ function endDateOfPeriod(period: ReportPeriod): string {
 }
 
 export async function getBalanceSheetReport(
-  input: { bookId?: string; period: ReportPeriod },
+  input: { bookId?: string | undefined; period: ReportPeriod },
   workspaceRoot?: string,
 ): Promise<{ bookId: string; balanceSheet: ReturnType<typeof buildBalanceSheet> }> {
   const config = await loadOrInitConfig(workspaceRoot);
@@ -593,7 +614,7 @@ async function balancesAsOf(bookId: string, period: ReportPeriod, workspaceRoot?
 }
 
 export async function getProfitLossReport(
-  input: { bookId?: string; period: ReportPeriod },
+  input: { bookId?: string | undefined; period: ReportPeriod },
   workspaceRoot?: string,
 ): Promise<{ bookId: string; profitLoss: ReturnType<typeof buildProfitLoss> }> {
   const config = await loadOrInitConfig(workspaceRoot);
@@ -606,7 +627,7 @@ export async function getProfitLossReport(
 }
 
 export async function getLedgerReport(
-  input: { bookId?: string; accountCode: string; period?: ReportPeriod },
+  input: { bookId?: string | undefined; accountCode: string; period?: ReportPeriod | undefined },
   workspaceRoot?: string,
 ): Promise<{ bookId: string; ledger: ReturnType<typeof buildLedger> }> {
   const config = await loadOrInitConfig(workspaceRoot);
@@ -636,17 +657,19 @@ function ensureValidYmd(label: string, value: unknown): string {
 }
 
 function ensureMetric(value: unknown): TimeSeriesMetric {
-  if (typeof value !== "string" || !(TIME_SERIES_METRICS as readonly string[]).includes(value)) {
+  const metric = TIME_SERIES_METRICS.find((candidate) => candidate === value);
+  if (metric === undefined) {
     throw new AccountingError(400, `getTimeSeries: metric must be one of ${TIME_SERIES_METRICS.join(", ")}`);
   }
-  return value as TimeSeriesMetric;
+  return metric;
 }
 
 function ensureGranularity(value: unknown): TimeSeriesGranularity {
-  if (typeof value !== "string" || !(TIME_SERIES_GRANULARITIES as readonly string[]).includes(value)) {
+  const granularity = TIME_SERIES_GRANULARITIES.find((candidate) => candidate === value);
+  if (granularity === undefined) {
     throw new AccountingError(400, `getTimeSeries: granularity must be one of ${TIME_SERIES_GRANULARITIES.join(", ")}`);
   }
-  return value as TimeSeriesGranularity;
+  return granularity;
 }
 
 function resolveAccountCode(metric: TimeSeriesMetric, raw: unknown): string | undefined {
@@ -663,7 +686,7 @@ function resolveAccountCode(metric: TimeSeriesMetric, raw: unknown): string | un
 }
 
 export interface TimeSeriesReportInput {
-  bookId?: string;
+  bookId?: string | undefined;
   metric: unknown;
   granularity: unknown;
   from: unknown;
@@ -733,11 +756,11 @@ export async function getTimeSeriesReport(input: TimeSeriesReportInput, workspac
 
 // ── snapshot admin ─────────────────────────────────────────────────
 
-export async function rebuildSnapshots(input: { bookId?: string }, workspaceRoot?: string): Promise<{ bookId: string; rebuilt: string[] }> {
+export async function rebuildSnapshots(input: { bookId?: string | undefined }, workspaceRoot?: string): Promise<{ bookId: string; rebuilt: string[] }> {
   const config = await loadOrInitConfig(workspaceRoot);
   const bookId = resolveBookId(config, input.bookId);
   const result = await rebuildAllSnapshots(bookId, workspaceRoot);
-  publishBookChange(bookId, { kind: ACCOUNTING_BOOK_EVENT_KINDS.snapshotsReady });
+  publishBookChange(bookId, { kind: ACCOUNTING_BOOK_EVENT_KINDS.snapshotsReady }, workspaceRoot);
   return { bookId, rebuilt: result.rebuilt };
 }
 

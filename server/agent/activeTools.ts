@@ -31,6 +31,7 @@ import type { ToolDefinition } from "gui-chat-protocol";
 import { mcpTools, isMcpToolEnabled } from "./mcp-tools/index.js";
 import { PLUGIN_DEFS, TOOL_ENDPOINTS } from "./plugin-names.js";
 import { getRuntimePlugins } from "../plugins/runtime-registry.js";
+import { hasStringProp } from "../utils/types.js";
 
 /** The MCP server id the parent registers via `--mcp-config` (see
  *  `buildMulmoclaudeServer` in `config.ts`). The Claude Agent SDK
@@ -57,25 +58,23 @@ export interface ActiveToolDescriptor {
   description: string;
   /** Optional richer prompt the plugin author wrote for the system
    *  prompt. Falls back to `description` when missing. */
-  prompt?: string;
+  prompt?: string | undefined;
   /** HTTP endpoint the MCP child posts to when the tool is called.
    *  Static GUI plugins look this up via `TOOL_ENDPOINTS`; runtime
    *  plugins always go through the generic dispatch route; pure
    *  MCP tools handle the call internally and have no endpoint. */
-  endpoint?: string;
+  endpoint?: string | undefined;
   /** Where the descriptor came from. Useful for telemetry / debug
    *  logging; not consumed by the production tool-call path. */
   source: ToolSource;
 }
 
-const FULL_PREFIX = `mcp__${MCP_SERVER_ID}__`;
-const fullNameFor = (toolName: string): string => `${FULL_PREFIX}${toolName}`;
-const promptFor = (def: ToolDefinition): string | undefined => {
-  if ("prompt" in def && typeof (def as { prompt?: unknown }).prompt === "string") {
-    return (def as { prompt: string }).prompt;
-  }
-  return undefined;
-};
+/** What every tool published by the built-in broker is called. User-configured
+ *  MCP servers get their own `mcp__<their-id>__` prefix, so this is how callers
+ *  tell "our broker answered" from "some MCP server answered". */
+export const BUILTIN_MCP_TOOL_PREFIX = `mcp__${MCP_SERVER_ID}__`;
+const fullNameFor = (toolName: string): string => `${BUILTIN_MCP_TOOL_PREFIX}${toolName}`;
+const promptFor = (def: ToolDefinition): string | undefined => (hasStringProp(def, "prompt") ? def.prompt : undefined);
 
 export function getActiveToolDescriptors(role: Role): ActiveToolDescriptor[] {
   const allowed = new Set<string>(role.availablePlugins);

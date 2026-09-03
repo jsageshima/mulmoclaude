@@ -76,6 +76,10 @@ function convertXlsx(data: string): string {
   const parts: string[] = [];
   for (const name of workbook.SheetNames) {
     const sheet = workbook.Sheets[name];
+    // A name listed in `SheetNames` with no entry in `Sheets` is a malformed
+    // workbook. Throw so `tryConvertXlsx` reports the whole attachment as
+    // skipped-with-a-reason, rather than silently handing back partial data.
+    if (!sheet) throw new Error(`sheet "${name}" is listed but missing from the workbook`);
     const csv = XLSX.utils.sheet_to_csv(sheet);
     if (workbook.SheetNames.length > 1) {
       parts.push(`## Sheet: ${name}\n\n${csv}`);
@@ -247,29 +251,4 @@ export async function convertAttachment(att: Attachment): Promise<ConversionResu
   if (att.mimeType === XLSX_MIME) return tryConvertXlsx(att);
   if (att.mimeType === PPTX_MIME) return tryConvertPptx(att);
   return { kind: "skipped", reason: `unsupported MIME type: ${att.mimeType}` };
-}
-
-/** MIME types that can be converted (for UI accept list).
- *  Must stay aligned with isTextMime() + the office constants. */
-export const CONVERTIBLE_MIME_TYPES = [
-  // Text
-  "text/plain",
-  "text/csv",
-  "text/html",
-  "text/xml",
-  "text/markdown",
-  "text/yaml",
-  "text/x-yaml",
-  "application/json",
-  "application/xml",
-  "application/x-yaml",
-  "application/toml",
-  // Office
-  DOCX_MIME,
-  XLSX_MIME,
-  PPTX_MIME,
-] as const;
-
-export function isConvertibleMime(mime: string): boolean {
-  return isTextMime(mime) || mime === DOCX_MIME || mime === XLSX_MIME || mime === PPTX_MIME;
 }

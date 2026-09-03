@@ -20,8 +20,10 @@
 import { cp, mkdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { log, getWorkspaceRoot, isPresetSlug, skillsStagingDir, archiveDir as archiveRelDir } from "./host";
+import { log, getWorkspaceRoot, isPresetSlug, stagingSkillDir, archiveDir as archiveRelDir } from "./host";
 import { isContainedInRoot } from "./paths";
+import { checkpointSqliteDatabase } from "./sqliteStore";
+import { ingestStatePath } from "../../feeds/paths";
 import type { LoadedCollection } from "./discoveredCollection";
 
 export type DeleteCollectionResult =
@@ -29,7 +31,14 @@ export type DeleteCollectionResult =
   | { kind: "user-scope"; slug: string }
   | { kind: "preset"; slug: string }
   | { kind: "unsafe-data-path"; slug: string }
-  | { kind: "path-escape"; slug: string };
+  | { kind: "path-escape"; slug: string }
+  /** A `storage: firestore` collection: its records are documents of a SHARED
+   *  app, which this delete can neither archive nor remove. Deleting the skill
+   *  would leave them in `apps/{aid}/collections/{cid}/items` with no
+   *  collection left to reach them through — and they are not only this
+   *  machine's: other members' live views are served from the same documents.
+   *  Refused outright rather than done partially. */
+  | { kind: "unsupported-backend"; slug: string };
 
 type DeleteRefusal = Exclude<DeleteCollectionResult, { kind: "ok" }>;
 
@@ -44,6 +53,7 @@ export function deleteCollectionRefusalMessage(result: DeleteRefusal): string {
     preset: `collection '${slug}' is a preset (mc-*) and re-seeds on restart; unstar it from the catalog instead`,
     "unsafe-data-path": `collection '${slug}' declares a dataPath outside its own data/${slug}/ subtree; refusing to delete`,
     "path-escape": `a directory for collection '${slug}' escapes the workspace`,
+    "unsupported-backend": `collection '${slug}' is a shared collection — its records are documents of its app, which this delete can neither archive nor remove, and other members read the same documents. Removing its records first does NOT unlock it. To retire the whole app, a Firestore project administrator deletes it recursively (\`firebase firestore:delete "apps/<aid>" --recursive\`, children first); the app owner's client credentials cannot do it.`,
   };
   return messages[result.kind];
 }
@@ -57,11 +67,6 @@ export interface DeleteCollectionOptions {
    *  a fixed stamp so the asserted path is deterministic; production
    *  leaves it unset and the current UTC date (YYYY-MM-DD) is used. */
   dateStamp?: string;
-}
-
-/** The canonical staging dir for a slug: `data/skills/<slug>`. */
-function stagingSkillDir(workspaceRoot: string, slug: string): string {
-  return path.join(skillsStagingDir(workspaceRoot), slug);
 }
 
 async function pathExists(target: string): Promise<boolean> {
@@ -81,7 +86,14 @@ function todayStamp(): string {
 /** Every directory the delete will touch must resolve under the
  *  workspace root — guards against a symlinked ancestor escaping it. */
 function deleteTargets(collection: LoadedCollection, workspaceRoot: string): string[] {
-  return [stagingSkillDir(workspaceRoot, collection.slug), collection.skillDir, collection.dataDir];
+  const staging = stagingSkillDir(workspaceRoot, collection.slug);
+  return [
+    ...(staging === null ? [] : [staging]),
+    collection.skillDir,
+    collection.dataDir,
+    ingestStatePath(collection.slug, workspaceRoot),
+    ...(collection.storageFile !== undefined ? [collection.storageFile] : []),
+  ];
 }
 
 /** The records directory the delete recursively archives + removes
@@ -110,14 +122,56 @@ function isDataDirSafe(dataDir: string, slug: string, workspaceRoot: string): bo
   return acceptableRoots.some((root) => resolved === root || resolved.startsWith(root + path.sep));
 }
 
-function buildRestoreDoc(collection: LoadedCollection): string {
-  const { slug, schema } = collection;
-  return `# Restore "${schema.title}" (collection \`${slug}\`)
+/** Step 2 of the restore doc — how to bring the records back. A
+ *  `dataSource` collection has no record files to copy (its rows live in
+ *  the external data file, which the delete never touches). */
+function restoreRecordsStep(schema: LoadedCollection["schema"]): string {
+  if (schema.storage?.type === "firestore") {
+    // Unreachable while `deleteCollection` refuses shared collections (see
+    // below); kept honest in case that gate ever moves.
+    return `2. Records: NOT archived. This is a shared collection: its records are
+   documents at \`apps/<aid>/collections/<cid>/items\`, which this delete did
+   not touch or export. They are still there, and other members still read
+   them.`;
+  }
+  if (schema.storage !== undefined) {
+    return `2. Records: copy the archived database file
+   \`${path.basename(schema.storage.path)}\` (next to this document) back to
+   \`${schema.storage.path}\` (workspace-relative, \`cp\`). It holds every
+   record. If \`-wal\`/\`-journal\` sidecar files were archived alongside
+   it, copy them back too.`;
+  }
+  if (schema.dataPath === undefined) {
+    return `2. Records: nothing to copy. This is a \`dataSource\` collection —
+   its records are the rows of \`${schema.dataSource?.path}\`, which the
+   delete never touched.`;
+  }
+  return `2. Copy the item data: \`cp\` every file under \`records/\` into
+   \`${schema.dataPath}/\`. The records are part of the collection and
+   must be restored. They are plain data files (NOT bridged), so use
+   \`cp\` — the Write-tool rule in step 1 applies ONLY to the skill
+   files, not to these records (there may be many; copy them, do not
+   Write them one by one).`;
+}
 
-This folder is an automatic backup made when the collection was deleted.
-Follow these steps to restore it.
+/** Step 1 of the restore doc, which depends on the root's authoring layout.
+ *
+ *  A staged root routes around the `.claude/` permission gate and relies on the
+ *  bridge hook; a root with no staging tree has neither, so the same
+ *  instructions would have the user restore into `data/skills/<slug>/`, where
+ *  nothing would ever read it — the collection would stay deleted while the
+ *  document said it was restored. */
+function restoreSkillStep(slug: string, staged: boolean): string {
+  if (!staged) {
+    return `1. Recreate the skill files in \`.claude/skills/${slug}/\`: read each
+   file under \`skill/\` and write it to the matching path — \`SKILL.md\`,
+   \`schema.json\`, any \`templates/*\`, and any \`views/*\`.
 
-1. Recreate the skill files in \`data/skills/${slug}/\` using the **Write
+   This project has no \`data/skills/\` staging tree and no bridge hook, so
+   the skill directory is read directly and no mirroring step follows. Do
+   NOT restore into \`data/skills/${slug}/\` — nothing reads it there.`;
+  }
+  return `1. Recreate the skill files in \`data/skills/${slug}/\` using the **Write
    tool**: read each file under \`skill/\` and Write it to the matching
    path — \`SKILL.md\`, \`schema.json\`, and any \`templates/*\`.
 
@@ -128,21 +182,34 @@ Follow these steps to restore it.
    \`cp\` would leave the files in staging with no \`.claude/skills/\`
    mirror — the collection would stay invisible. (Writing
    \`.claude/skills/\` directly is not an option either: that path is
-   permission-gated.)
+   permission-gated.)`;
+}
 
-2. Copy the item data: \`cp\` every file under \`records/\` into
-   \`${schema.dataPath}/\`. The records are part of the collection and
-   must be restored. They are plain data files (NOT bridged), so use
-   \`cp\` — the Write-tool rule in step 1 applies ONLY to the skill
-   files, not to these records (there may be many; copy them, do not
-   Write them one by one).
+function buildRestoreDoc(collection: LoadedCollection, staged: boolean): string {
+  const { slug, schema } = collection;
+  return `# Restore "${schema.title}" (collection \`${slug}\`)
+
+This folder is an automatic backup made when the collection was deleted.
+Follow these steps to restore it.
+
+${restoreSkillStep(slug, staged)}
+
+${restoreRecordsStep(schema)}
 
 3. Confirm the collection reappears at \`/collections/${slug}\`.
 
 - slug: \`${slug}\`
 - title: ${schema.title}
-- dataPath: \`${schema.dataPath}\`
+- dataPath: \`${schema.dataPath ?? recordLocationLabel(schema)}\`
 `;
+}
+
+/** Where a non-`dataPath` collection's records live, for the restore doc's
+ *  header line. */
+function recordLocationLabel(schema: LoadedCollection["schema"]): string {
+  if (schema.storage?.type === "firestore") return "(storage) shared app";
+  if (schema.storage !== undefined) return `(storage) ${schema.storage.path}`;
+  return `(dataSource) ${schema.dataSource?.path}`;
 }
 
 /** Copy one skill copy + the records + RESTORE.md into `archiveDir`. */
@@ -150,22 +217,60 @@ async function writeArchive(collection: LoadedCollection, archiveDir: string, wo
   // Prefer the canonical staging dir; fall back to the active mirror
   // for a project collection that was created without the bridge.
   const staging = stagingSkillDir(workspaceRoot, collection.slug);
-  const skillSrc = (await pathExists(staging)) ? staging : collection.skillDir;
+  const skillSrc = staging !== null && (await pathExists(staging)) ? staging : collection.skillDir;
   await cp(skillSrc, path.join(archiveDir, "skill"), { recursive: true });
   if (await pathExists(collection.dataDir)) {
     await cp(collection.dataDir, path.join(archiveDir, "records"), { recursive: true });
   }
-  await writeFile(path.join(archiveDir, "RESTORE.md"), buildRestoreDoc(collection), "utf-8");
+  // A `storage` collection's records live in its database file (the
+  // dataDir is a phantom) — archive it under its own basename so RESTORE
+  // can point `storage.path` back at it. Checkpoint first so the main file
+  // alone is a complete snapshot (in WAL mode, committed rows can live
+  // only in `<db>-wal`); if the checkpoint fails (older Node, locked db),
+  // archive the sidecars too — either way no committed data is lost.
+  // (`dataSourceFile` is deliberately NOT archived or removed: an external
+  // dataSource file is user-owned.)
+  if (collection.storageFile !== undefined && (await pathExists(collection.storageFile))) {
+    const checkpointed = await checkpointSqliteDatabase(collection.storageFile);
+    await cp(collection.storageFile, path.join(archiveDir, path.basename(collection.storageFile)));
+    if (!checkpointed) {
+      for (const suffix of ["-wal", "-journal", "-shm"]) {
+        const sidecar = `${collection.storageFile}${suffix}`;
+        if (await pathExists(sidecar)) await cp(sidecar, path.join(archiveDir, path.basename(sidecar)));
+      }
+    }
+  }
+  await writeFile(path.join(archiveDir, "RESTORE.md"), buildRestoreDoc(collection, staging !== null), "utf-8");
 }
 
 /** Remove all three locations. `rm -rf`-style (force) so a missing dir
  *  is a no-op; the now-empty data parent (`data/<slug>/` after its
  *  `items/` is gone) is swept too, but only when empty. */
 async function removeLocations(collection: LoadedCollection, workspaceRoot: string): Promise<void> {
-  await rm(stagingSkillDir(workspaceRoot, collection.slug), { recursive: true, force: true });
+  // Only when the root HAS a staging tree. A host that returned the skill dir
+  // here instead of null would have this `rm -rf` delete the committed skill
+  // under the name "staging" — see the `skillsStagingDir` contract.
+  const staging = stagingSkillDir(workspaceRoot, collection.slug);
+  if (staging !== null) await rm(staging, { recursive: true, force: true });
   await rm(collection.skillDir, { recursive: true, force: true });
   await rm(collection.dataDir, { recursive: true, force: true });
   await rmdir(path.dirname(collection.dataDir)).catch(() => undefined);
+  // The retrieval cursor lives in a SHARED dir (`data/ingest-state/<slug>.json`),
+  // outside every per-collection location above, so nothing else would remove
+  // it. Left behind, a collection recreated under the same slug inherits the old
+  // `lastFetchedAt` and takes the "wait for the interval" branch in
+  // `isDailyAtHourDue` instead of fetching immediately — it just sits empty
+  // (#2550). Deliberately not archived: the archive restores user data, and
+  // restoring a stale cursor would reintroduce exactly this bug.
+  await rm(ingestStatePath(collection.slug, workspaceRoot), { force: true });
+  // The archived copy above is the backup; remove the live db (+ sqlite
+  // sidecars) so a deleted collection doesn't leave orphaned data behind.
+  if (collection.storageFile !== undefined) {
+    await rm(collection.storageFile, { force: true });
+    await rm(`${collection.storageFile}-wal`, { force: true });
+    await rm(`${collection.storageFile}-journal`, { force: true });
+    await rm(`${collection.storageFile}-shm`, { force: true });
+  }
 }
 
 export async function deleteCollection(collection: LoadedCollection, opts: DeleteCollectionOptions = {}): Promise<DeleteCollectionResult> {
@@ -173,6 +278,10 @@ export async function deleteCollection(collection: LoadedCollection, opts: Delet
   const workspaceRoot = opts.workspaceRoot ?? getWorkspaceRoot();
   if (collection.source === "user") return { kind: "user-scope", slug };
   if (isPresetSlug(slug)) return { kind: "preset", slug };
+  if (collection.schema.storage?.type === "firestore") {
+    log.warn("collections", "deleteCollection refused: a shared collection's records can be neither archived nor removed here", { slug });
+    return { kind: "unsupported-backend", slug };
+  }
   if (!isDataDirSafe(collection.dataDir, slug, workspaceRoot)) {
     log.warn("collections", "deleteCollection refused: dataDir is not under the per-collection root", { slug, dataDir: collection.dataDir });
     return { kind: "unsafe-data-path", slug };

@@ -5,8 +5,10 @@
 import { v4 as uuidv4 } from "uuid";
 import type { ToolResultComplete } from "gui-chat-protocol/vue";
 import type { ActiveSession, SkillScope } from "../../types/session";
+import type { PersistedAttachment } from "../../types/attachment";
 import { makeSkillResult, makeTextResult, SKILL_TOOL_NAME } from "../tools/result";
 import { shouldSelectAssistantText } from "../agent/toolCalls";
+import { isRecord } from "../types";
 
 /** Push a result and record its timestamp in one place. */
 export function pushResult(session: ActiveSession, result: ToolResultComplete): void {
@@ -29,34 +31,41 @@ export function pushErrorMessage(session: ActiveSession, message: string): void 
 }
 
 /** Append the user's message so it renders immediately. `attachments`
- *  carries the workspace-relative paths the user attached for this
- *  turn (paste/drop/file-picker) so the chat bubble can render an
- *  icon / thumbnail chip alongside the text. */
-export function beginUserTurn(session: ActiveSession, message: string, attachments?: readonly string[]): void {
+ *  carries the files the user attached for this turn (paste/drop/
+ *  file-picker) so the chat bubble can render an icon / thumbnail chip
+ *  alongside the text, labelled with the original filename when known. */
+export function beginUserTurn(session: ActiveSession, message: string, attachments?: readonly PersistedAttachment[]): void {
   session.updatedAt = new Date().toISOString();
   pushResult(session, makeTextResult(message, "user", attachments));
   session.runStartIndex = session.toolResults.length;
 }
 
+/** The tail result when it is a text-response carrying a record payload.
+ *  `data` is the live object, so callers can stream text onto it. */
+function tailTextResponse(session: ActiveSession): { result: ToolResultComplete; data: Record<string, unknown> } | null {
+  const last = session.toolResults[session.toolResults.length - 1];
+  if (!last || last.toolName !== "text-response" || !isRecord(last.data)) return null;
+  return { result: last, data: last.data };
+}
+
 /** Append text to the last assistant text-response if one exists.
  *  Returns true if appended, false if a new card is needed. */
 export function appendToLastAssistantText(session: ActiveSession, text: string): boolean {
-  const last = session.toolResults[session.toolResults.length - 1];
-  const lastData = last?.data as { role?: string; text?: string } | undefined;
-  if (last?.toolName !== "text-response" || lastData?.role !== "assistant") {
+  const tail = tailTextResponse(session);
+  if (!tail || tail.data.role !== "assistant") {
     return false;
   }
-  lastData.text = (lastData.text ?? "") + text;
-  last.message = (last.message ?? "") + text;
+  const previous = typeof tail.data.text === "string" ? tail.data.text : "";
+  tail.data.text = previous + text;
+  tail.result.message = (tail.result.message ?? "") + text;
   return true;
 }
 
 /** Check if an incoming user text event is a duplicate of the last
  *  user message (sent by this tab via beginUserTurn). */
 function isDuplicateUserText(session: ActiveSession, message: string): boolean {
-  const last = session.toolResults[session.toolResults.length - 1];
-  const lastData = last?.data as { role?: string; text?: string } | undefined;
-  return last?.toolName === "text-response" && lastData?.role === "user" && lastData?.text === message;
+  const tail = tailTextResponse(session);
+  return tail !== null && tail.data.role === "user" && tail.data.text === message;
 }
 
 /** Handle an incoming text event (user or assistant) from the
@@ -65,7 +74,7 @@ function isDuplicateUserText(session: ActiveSession, message: string): boolean {
  *  result when appropriate. `attachments` is forwarded for cross-tab
  *  user-text broadcasts so observing tabs render chips identically
  *  to the originating tab. */
-export function applyTextEvent(session: ActiveSession, message: string, source: "user" | "assistant", attachments?: readonly string[]): void {
+export function applyTextEvent(session: ActiveSession, message: string, source: "user" | "assistant", attachments?: readonly PersistedAttachment[]): void {
   if (source === "user") {
     if (!isDuplicateUserText(session, message)) {
       pushResult(session, makeTextResult(message, "user", attachments));
@@ -86,13 +95,13 @@ export function applyTextEvent(session: ActiveSession, message: string, source: 
   }
 }
 
-/** Replace the trailing assistant text-response (the streamed skill
- *  body from Claude CLI) with a collapsed skill card, preserving the
- *  uuid so any view bound to that uuid (selection, scroll anchors)
- *  doesn't lose its handle. Falls back to pushing a fresh skill
- *  card if no assistant text-response is at the tail (e.g. flush
- *  fired with no streamed deltas, or another result snuck in
- *  between).  #1218 */
+/** Append a collapsed skill card. #1218
+ *
+ *  This used to REPLACE a trailing assistant text-response, because the server
+ *  broadcast the SKILL.md body as ordinary `text` first and the card had to
+ *  overwrite it. The server no longer does that (#2821), so the trailing card
+ *  is now the assistant's own prose before the Skill call ("I'll use the X
+ *  skill…") — overwriting it would delete real output. */
 export function applySkillEvent(
   session: ActiveSession,
   payload: {
@@ -103,14 +112,6 @@ export function applySkillEvent(
     message: string;
   },
 ): void {
-  const last = session.toolResults[session.toolResults.length - 1];
-  const lastData = last?.data as { role?: string } | undefined;
-  if (last?.toolName === "text-response" && lastData?.role === "assistant") {
-    const replacement = makeSkillResult(payload);
-    // Preserve uuid so selection / scroll anchors don't blink off.
-    Object.assign(last, { ...replacement, uuid: last.uuid });
-    return;
-  }
   const skillResult = makeSkillResult(payload);
   pushResult(session, skillResult);
   if (shouldSelectAssistantText(session.toolResults, session.runStartIndex)) {
@@ -125,9 +126,9 @@ export { SKILL_TOOL_NAME };
 /** In-place update a result that was re-emitted by a plugin view
  *  (e.g. after the user edits a chart config). */
 export function updateResult(session: ActiveSession, updatedResult: ToolResultComplete): void {
-  const index = session.toolResults.findIndex((result) => result.uuid === updatedResult.uuid);
-  if (index !== -1) {
-    Object.assign(session.toolResults[index], updatedResult);
+  const existing = session.toolResults.find((result) => result.uuid === updatedResult.uuid);
+  if (existing) {
+    Object.assign(existing, updatedResult);
   }
 }
 

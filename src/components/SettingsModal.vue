@@ -1,8 +1,8 @@
 <template>
   <div v-if="open" class="fixed inset-0 z-50 bg-black/40 flex items-start justify-center pt-16" data-testid="settings-modal-backdrop" @click="close">
     <div
-      class="bg-white rounded-lg shadow-xl max-w-[95vw] max-h-[85vh] flex flex-col"
-      :class="isFullTab ? 'w-[64rem] h-[85vh]' : 'w-[52rem]'"
+      class="bg-white rounded-lg shadow-xl w-[clamp(64rem,88vw,90rem)] max-w-[95vw] max-h-[85vh] flex flex-col"
+      :class="{ 'h-[85vh]': isFullTab }"
       role="dialog"
       aria-modal="true"
       aria-labelledby="settings-modal-title"
@@ -41,7 +41,10 @@
           </div>
         </nav>
 
-        <div :class="isFullTab ? 'flex-1 min-h-0 overflow-hidden text-gray-900' : 'px-5 py-4 overflow-y-auto flex-1 space-y-4 text-gray-900'">
+        <!-- Form tabs cap their own width: the modal is sized for the
+             skill / role editors, and single-column inputs stretched to
+             that width are hard to read. -->
+        <div :class="isFullTab ? 'flex-1 min-h-0 overflow-hidden text-gray-900' : 'px-5 py-4 overflow-y-auto flex-1 max-w-[52rem] space-y-4 text-gray-900'">
           <!-- Full management surfaces (relocated from the top-bar
                launcher). Each ships its own header / scrolling / save,
                so they render full-bleed. SkillsView calls useRuntime()
@@ -164,6 +167,8 @@
 
             <SettingsPhotosTab v-else-if="activeTab === 'photos'" :reload-token="photosReloadToken" />
 
+            <SettingsGoogleTab v-else-if="activeTab === 'google'" :reload-token="googleReloadToken" />
+
             <SettingsModelTab v-else-if="activeTab === 'model'" :reload-token="modelReloadToken" @saved="emit('saved')" />
 
             <SettingsVoiceTab v-else-if="activeTab === 'voice'" :reload-token="voiceReloadToken" />
@@ -173,6 +178,11 @@
             <SettingsJournalTab v-else-if="activeTab === 'journal'" :reload-token="journalReloadToken" @saved="emit('saved')" />
 
             <SettingsNotificationsTab v-else-if="activeTab === 'notifications'" :reload-token="notificationsReloadToken" @saved="emit('saved')" />
+            <!-- Its own `v-if`, not part of the chain above: the chain is
+                 long and every entry added to it has to stay adjacent to
+                 survive the compiler. This tab is mutually exclusive with
+                 the rest by construction, so it does not need to be in it. -->
+            <SettingsQuitTab v-if="activeTab === 'quit'" @stopped="emit('stopped')" />
           </template>
         </div>
       </div>
@@ -201,11 +211,13 @@ import SettingsWorkspaceDirsTab from "./SettingsWorkspaceDirsTab.vue";
 import SettingsReferenceDirsTab from "./SettingsReferenceDirsTab.vue";
 import SettingsMapTab from "./SettingsMapTab.vue";
 import SettingsPhotosTab from "./SettingsPhotosTab.vue";
+import SettingsGoogleTab from "./SettingsGoogleTab.vue";
 import SettingsModelTab from "./SettingsModelTab.vue";
 import SettingsVoiceTab from "./SettingsVoiceTab.vue";
 import SettingsChatIndexTab from "./SettingsChatIndexTab.vue";
 import SettingsJournalTab from "./SettingsJournalTab.vue";
 import SettingsNotificationsTab from "./SettingsNotificationsTab.vue";
+import SettingsQuitTab from "./SettingsQuitTab.vue";
 import SkillsView from "../plugins/manageSkills/View.vue";
 import RolesView from "./RolesView.vue";
 import PluginScopedRoot from "./PluginScopedRoot.vue";
@@ -246,6 +258,7 @@ const emit = defineEmits<{
   "update:open": [value: boolean];
   saved: [];
   "ask-gemini": [];
+  stopped: [];
 }>();
 
 // Typed ref to the SettingsMcpTab. Needed so close() can check
@@ -255,7 +268,22 @@ const emit = defineEmits<{
 const mcpTabRef = ref<{ flushDraft: () => boolean; hasPendingDraft: () => boolean } | null>(null);
 
 type TabId =
-  "gemini" | "tools" | "mcp" | "dirs" | "refs" | "map" | "photos" | "model" | "voice" | "chatIndex" | "journal" | "notifications" | "skills" | "roles";
+  | "gemini"
+  | "tools"
+  | "mcp"
+  | "dirs"
+  | "refs"
+  | "map"
+  | "photos"
+  | "google"
+  | "model"
+  | "voice"
+  | "chatIndex"
+  | "journal"
+  | "notifications"
+  | "skills"
+  | "roles"
+  | "quit";
 
 const activeTab = ref<TabId>("tools");
 
@@ -275,10 +303,13 @@ const GROUPS: readonly { key: string; items: readonly TabId[] }[] = [
   { key: "servers", items: ["mcp"] },
   { key: "workspace", items: ["dirs", "refs"] },
   { key: "notifications", items: ["notifications"] },
-  { key: "plugins", items: ["map", "photos"] },
+  { key: "plugins", items: ["map", "photos", "google"] },
   // Management surfaces relocated from the top-bar launcher (#skills /
   // #roles). Both are static configuration, not dynamic workspace data.
   { key: "management", items: ["skills", "roles"] },
+  // Last on purpose: stopping the server is a deliberate act, not
+  // something to sit a mis-click away from the controls above (#2616).
+  { key: "server", items: ["quit"] },
 ];
 
 const visibleGroups = computed(() =>
@@ -303,6 +334,7 @@ function onMapSaved(): void {
 // the Photos tab refetches the autoCapture flag (could have been
 // hand-edited in settings.json since the last visit).
 const photosReloadToken = ref(0);
+const googleReloadToken = ref(0);
 const modelReloadToken = ref(0);
 const voiceReloadToken = ref(0);
 const chatIndexReloadToken = ref(0);
@@ -513,6 +545,7 @@ watch(
       loadConnectors();
       mapReloadToken.value += 1;
       photosReloadToken.value += 1;
+      googleReloadToken.value += 1;
       modelReloadToken.value += 1;
       voiceReloadToken.value += 1;
       chatIndexReloadToken.value += 1;

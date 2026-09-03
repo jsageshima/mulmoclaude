@@ -16,16 +16,24 @@
 
 import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
+
 import path from "node:path";
 import type { Request, Response, Router } from "express";
 import mulmoScriptRouter from "../../server/api/routes/mulmo-script.js";
-import { announceOptionalDeps, buildOptionalDepNotification } from "../../server/system/announceOptionalDeps.js";
+import { announceOptionalDeps, buildOptionalDepNotification, shouldAnnounceDep } from "../../server/system/announceOptionalDeps.js";
 import { _resetOptionalDepsCacheForTest, _setOptionalDepsCacheForTest, type DepStatus, type OptionalDep } from "../../server/system/optionalDeps.js";
+import type { AppSettings } from "../../server/system/config.js";
 import { initNotifier, _setFilePathsForTesting } from "../../server/notifier/engine.js";
 import { log } from "../../server/system/logger/index.js";
 import { API_ROUTES } from "../../src/config/apiRoutes.js";
+import { makeTempDir } from "../helpers/tempDir.js";
+
+const VOICE_OFF: AppSettings = { extraAllowedTools: [] };
+const VOICE_ON: AppSettings = { extraAllowedTools: [], voiceInput: { enabled: true } };
+const WHISPER_ABSENT: Record<string, DepStatus> = {
+  whisper: { id: "whisper", available: false, reason: "not-on-path" },
+};
 
 interface RouterInternals {
   stack: { route?: { path: string; stack: { handle: (req: Request, res: Response) => unknown }[] } }[];
@@ -33,10 +41,10 @@ interface RouterInternals {
 
 function getHandler(router: Router, url: string): (req: Request, res: Response) => unknown {
   const internals = router as unknown as RouterInternals;
-  for (const layer of internals.stack) {
-    if (layer.route && layer.route.path === url) return layer.route.stack[0].handle;
-  }
-  throw new Error(`handler for ${url} not found in router stack`);
+  const layer = internals.stack.find((candidate) => candidate.route?.path === url);
+  const [first] = layer?.route?.stack ?? [];
+  if (!first) throw new Error(`handler for ${url} not found in router stack`);
+  return first.handle;
 }
 
 interface MockResponse {
@@ -120,11 +128,11 @@ describe("optional-deps: ffmpeg route guard", () => {
 
 describe("optional-deps: boot announcement", () => {
   let tmpDir = "";
-  const captured: { namespace: string; message: string; data?: object }[] = [];
+  const captured: { namespace: string; message: string; data?: object | undefined }[] = [];
   const originalWarn = log.warn;
 
   beforeEach(() => {
-    tmpDir = mkdtempSync(path.join(tmpdir(), "mulmo-optdeps-test-"));
+    tmpDir = makeTempDir("mulmo-optdeps-test-");
     _setFilePathsForTesting({ active: path.join(tmpDir, "active.json"), history: path.join(tmpDir, "history.json") });
     initNotifier({ publish: () => {} });
     captured.length = 0;
@@ -141,7 +149,7 @@ describe("optional-deps: boot announcement", () => {
 
   it("warns under the 'deps' namespace and attributes presentMulmoScript when ffmpeg is absent", async () => {
     _setOptionalDepsCacheForTest(FFMPEG_ABSENT);
-    await announceOptionalDeps();
+    await announceOptionalDeps(VOICE_OFF);
     const depWarn = captured.find((entry) => entry.namespace === "deps");
     assert.ok(depWarn, "a 'deps' warn must be emitted for the missing dependency");
     const data = depWarn.data as { depId?: string; affectedPlugins?: string[] };
@@ -151,12 +159,43 @@ describe("optional-deps: boot announcement", () => {
 
   it("does not warn for ffmpeg when it is present", async () => {
     _setOptionalDepsCacheForTest(FFMPEG_PRESENT);
-    await announceOptionalDeps();
+    await announceOptionalDeps(VOICE_OFF);
     assert.equal(
       captured.find((entry) => entry.namespace === "deps"),
       undefined,
       "no 'deps' warn when the dependency is available",
     );
+  });
+
+  it("does NOT warn for a missing whisper-server when voice input is disabled", async () => {
+    _setOptionalDepsCacheForTest(WHISPER_ABSENT);
+    await announceOptionalDeps(VOICE_OFF);
+    assert.equal(
+      captured.find((entry) => entry.namespace === "deps"),
+      undefined,
+      "whisper is opt-in and off — a missing binary must stay silent",
+    );
+  });
+
+  it("DOES warn for a missing whisper-server once voice input is enabled", async () => {
+    _setOptionalDepsCacheForTest(WHISPER_ABSENT);
+    await announceOptionalDeps(VOICE_ON);
+    const depWarn = captured.find((entry) => entry.namespace === "deps");
+    assert.ok(depWarn, "with voice input on, a missing whisper-server must warn");
+    assert.equal((depWarn.data as { depId?: string }).depId, "whisper");
+  });
+});
+
+describe("shouldAnnounceDep (opt-in gate)", () => {
+  it("gates whisper on voiceInput.enabled", () => {
+    assert.equal(shouldAnnounceDep("whisper", VOICE_ON), true);
+    assert.equal(shouldAnnounceDep("whisper", VOICE_OFF), false);
+    assert.equal(shouldAnnounceDep("whisper", { extraAllowedTools: [], voiceInput: { enabled: false } }), false);
+  });
+
+  it("always announces non-opt-in deps (docker, ffmpeg)", () => {
+    assert.equal(shouldAnnounceDep("docker", VOICE_OFF), true);
+    assert.equal(shouldAnnounceDep("ffmpeg", VOICE_OFF), true);
   });
 });
 

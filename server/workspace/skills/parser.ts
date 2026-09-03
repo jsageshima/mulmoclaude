@@ -7,7 +7,7 @@
 
 import { TIME_UNIT_MS, ONE_SECOND_MS } from "../../utils/time.js";
 import { LEADING_BLANK_LINES_PATTERN } from "../../utils/regex.js";
-import { parseFrontmatter } from "../../utils/markdown/frontmatter.js";
+import { parseFrontmatter } from "@mulmoclaude/markdown-utils/markdown/frontmatter";
 import { SCHEDULE_TYPES } from "@receptron/task-scheduler";
 
 export interface SkillSchedule {
@@ -56,6 +56,7 @@ function parseScheduleValue(raw: string): SkillSchedule["parsed"] {
   const intervalMatch = trimmed.match(/^interval\s+(\d+)([smh])$/);
   if (intervalMatch) {
     const [, valueRaw, unit] = intervalMatch;
+    if (valueRaw === undefined || unit === undefined) return null;
     const value = Number(valueRaw);
     const unitMs = TIME_UNIT_MS[unit];
     if (!unitMs) return null;

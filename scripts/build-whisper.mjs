@@ -5,7 +5,7 @@
 // source rather than `brew install whisper-cpp` because the Homebrew
 // formula ships with `-DWHISPER_BUILD_SERVER=OFF` — it provides only
 // `whisper-cli`, not the warm-model HTTP server the app spawns. See
-// plans/feat-voice-input.md.
+// plans/done/feat-voice-input.md.
 //
 // macOS / Apple Silicon only (Metal acceleration). The build links the
 // dylibs with an absolute rpath into `.whisper/dist/lib`, so the
@@ -153,7 +153,9 @@ function main() {
   console.log("[build-whisper] done. Verify with:");
   console.log("  whisper-server --help | head -n 1");
   console.log("");
-  console.log(`[build-whisper] whisper-server is in ${where}. Restart 'yarn dev', then enable voice input in Settings → Voice (the model downloads on first enable).`);
+  console.log(
+    `[build-whisper] whisper-server is in ${where}. Restart 'yarn dev', then enable voice input in Settings → Voice (the model downloads on first enable).`,
+  );
 }
 
 main();

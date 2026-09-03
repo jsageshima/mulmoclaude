@@ -16,11 +16,13 @@
 // `field.type === "enum"` (etc.) before reading a variant key like `values`,
 // `to`, `formula`, or `of`.
 
+import { fieldText } from "./fieldText";
 import type { z } from "zod";
 import type {
   ActionSpecZ,
   CollectionSchemaZ,
   CustomViewZ,
+  DataSourceZ,
   DynamicIconRuleZ,
   DynamicIconSourceZ,
   DynamicIconSpecZ,
@@ -30,6 +32,7 @@ import type {
   FieldSpecZ,
   IngestZ,
   SpawnZ,
+  StorageZ,
   SubFieldSpecZ,
   WhenZ,
 } from "./schemaZ";
@@ -97,13 +100,17 @@ export type CollectionSubFieldSpec = z.infer<typeof SubFieldSpecZ>;
 
 export type CollectionFieldType = CollectionFieldSpec["type"];
 
-/** derived/embed/backlinks/toggle are host-computed or projected — never
- *  written to the record JSON, so required / value checks and edit-draft
- *  slots must not apply to them. THE single source for "computed" —
- *  lives here (zod-free at runtime) so browser code (`./draft`) and the
- *  zod record compiler (`./recordZ`, which re-exports it) share one set
- *  instead of drifting copies. */
-export const COMPUTED_TYPES: ReadonlySet<CollectionFieldType> = new Set<CollectionFieldType>(["derived", "embed", "backlinks", "toggle"]);
+/** The computed-boolean variant — a `where` predicate bound to a field
+ *  name; see `FlagFieldZ`. */
+export type CollectionFlagField = Extract<CollectionFieldSpec, { type: "flag" }>;
+
+/** derived/embed/backlinks/rollup/toggle/flag are host-computed or
+ *  projected — never written to the record JSON, so required / value
+ *  checks and edit-draft slots must not apply to them. THE single source
+ *  for "computed" — lives here (zod-free at runtime) so browser code
+ *  (`./draft`) and the zod record compiler (`./recordZ`, which re-exports
+ *  it) share one set instead of drifting copies. */
+export const COMPUTED_TYPES: ReadonlySet<CollectionFieldType> = new Set<CollectionFieldType>(["derived", "embed", "backlinks", "rollup", "toggle", "flag"]);
 
 /** Optional visibility predicate: the target (an action button or a
  *  field) renders only when the open record's `field` (stringified) is
@@ -121,13 +128,21 @@ export type CollectionActionWhen = CollectionWhen;
 /** A schema-declared, per-record action rendered as a button in the
  *  read-only detail view. Pure UI/behaviour directive — never stored,
  *  never validated against record data. All domain specifics (label,
- *  role, template) live in the schema / skill folder, so the host
- *  stays generic. See `ActionSpecZ`. */
+ *  role, template — or the declarative `set`) live in the schema / skill
+ *  folder, so the host stays generic. A discriminated union on `kind`;
+ *  see `ActionSpecZ`. */
 export type CollectionAction = z.infer<typeof ActionSpecZ>;
 
-/** The kind of work an action kicks off. v1 ships only `"chat"`; the enum
- *  (in `ActionSpecZ`) reserves room for a future `"mutate"`. */
+/** The kind of work an action kicks off: `"chat"` (visible LLM chat),
+ *  `"agent"` (hidden LLM worker), or `"mutate"` (declarative host write,
+ *  no LLM). */
 export type CollectionActionKind = CollectionAction["kind"];
+
+/** The LLM-seeded action variants (`role` + `template`). */
+export type CollectionSeededAction = Extract<CollectionAction, { kind: "chat" | "agent" }>;
+
+/** The declarative host-write variant (`set` + optional `require`/`params`). */
+export type CollectionMutateAction = Extract<CollectionAction, { kind: "mutate" }>;
 
 /** A custom (LLM-authored) HTML view for a collection. The host renders
  *  `file` in a sandboxed iframe over the collection's records; the view
@@ -141,7 +156,22 @@ export type CollectionCustomView = z.infer<typeof CustomViewZ>;
  *  collection's data endpoint. `read` returns enriched records (getItems
  *  semantics); `write` validates-and-stores rows (putItems semantics).
  *  There is deliberately no `delete` — a view can never do more than the
- *  agent's own `manageCollection` tool. */
+ *  agent's own `manageCollection` tool.
+ *
+ *  TWO HOST INVARIANTS ride on this token, and both are easy to break in a
+ *  multi-root host:
+ *
+ *  1. **The token carries an OPAQUE scope, never a path.** A collection's
+ *     identity is `(root, slug)`, so a token minted in a multi-root host has to
+ *     say which root — but the token is signed, not encrypted, and is handed to
+ *     an LLM-authored iframe. An absolute root in the payload publishes the
+ *     user's home directory to that iframe. Mint an opaque project id and
+ *     resolve it host-side.
+ *  2. **The scope goes in the TOKEN, not on `dataUrl`.** `__MC_VIEW.dataUrl` is
+ *     a bare base URL that views concatenate onto (`+ "?fields=…"`,
+ *     `+ "/query"`, `+ "/actions/…"`, `+ "/image?path=…"` — see
+ *     `assets/helps/custom-view.md`). A host that appends its own query
+ *     parameter there to carry the project breaks every one of those calls. */
 export type CollectionViewCapability = NonNullable<CollectionCustomView["capabilities"]>[number];
 
 /** How a `spawn` advances the source item's `triggerField` date to
@@ -193,20 +223,62 @@ export type DynamicIconSpec = z.infer<typeof DynamicIconSpecZ>;
  *  subsystem's `IngestSpec` is the same union under its historical name. */
 export type CollectionIngestSpec = z.infer<typeof IngestZ>;
 
+/** The `dataSource` block: this collection's records are the rows of an
+ *  external read-only data file (v1: CSV). See `DataSourceZ`. */
+export type CollectionDataSource = z.infer<typeof DataSourceZ>;
+
+/** The `storage` block: an alternative WRITABLE record backend (v1:
+ *  sqlite). See `StorageZ`. */
+export type CollectionStorage = z.infer<typeof StorageZ>;
+
+/** Every storage backend a schema can select. `file` is the implicit
+ *  default (`dataPath`); `csv` is implied by `dataSource`; other kinds are
+ *  named explicitly via `storage.type`. The server's store factory registry
+ *  (`server/store.ts`) is keyed by this. */
+export type CollectionStorageKind = "file" | "csv" | "sqlite" | "firestore";
+
+/** Which storage backend serves this schema's records. Derived, not stored:
+ *  existing schemas carry no `storage` key and must keep resolving exactly
+ *  as before (`dataSource` ⇒ csv, else file). */
+export function storageKindFor(schema: Pick<CollectionSchema, "dataSource" | "storage">): CollectionStorageKind {
+  if (schema.dataSource !== undefined) return "csv";
+  return schema.storage?.type ?? "file";
+}
+
 /** The whole `schema.json` contract. Key-level docs live on
  *  `CollectionSchemaZ` in `./schemaZ`. */
 export type CollectionSchema = z.infer<typeof CollectionSchemaZ>;
+
+/** True when `schema` declares an external `dataSource` — i.e. the
+ *  collection is READ-ONLY through every UI/tool write path (updates
+ *  happen by editing/replacing the data file itself). Isomorphic: both
+ *  the server write guards and the client's control hiding key off this
+ *  one predicate. */
+export function isReadOnlySchema(schema: Pick<CollectionSchema, "dataSource">): boolean {
+  return schema.dataSource !== undefined;
+}
 
 export interface CollectionSummary {
   slug: string;
   title: string;
   icon: string;
   source: CollectionSource;
+  /** Present (true) when the collection is backed by an external
+   *  `dataSource` and therefore read-only in every UI/tool write path.
+   *  Absent-when-writable, matching the other optional summary flags. */
+  readonly?: true;
   /** Slugs of the source collection(s) a `dynamicIcon` icon was computed
    *  from — present only when `schema.dynamicIcon` is set. Lets a client
    *  know which collection change-channel(s) to watch for a live icon
    *  update (see `useDynamicShortcutIcons`). */
   iconSources?: string[];
+  /** The app a SHARED collection belongs to — present iff the schema declares
+   *  `storage.type: "firestore"`. A client needs it to subscribe to the right
+   *  live-change channel: a shared collection publishes on
+   *  `collection:app/<aid>/<cid>`, and a subscriber that keys on the name alone
+   *  listens to the LOCAL channel, so the refetch never arrives. Not a secret —
+   *  it is committed in the repository every clone reads. */
+  appId?: string;
 }
 
 export interface CollectionDetail extends CollectionSummary {
@@ -223,6 +295,6 @@ export type CollectionItem = Record<string, unknown>;
 export function embedTargetId(field: CollectionFieldSpec, record: CollectionItem | null): string {
   if (field.type !== "embed") return "";
   if (field.id) return field.id;
-  if (field.idField && record) return String(record[field.idField] ?? "");
+  if (field.idField && record) return fieldText(record[field.idField]);
   return "";
 }

@@ -20,6 +20,7 @@ import { WORKSPACE_PATHS, WORKSPACE_DIRS } from "../paths.js";
 import { isPhotoExifAutoCaptureEnabled, loadSettings } from "../../system/config.js";
 import { isExifSupportedMime, readPhotoExif, type ExifParser, type PhotoExif } from "../../utils/exif.js";
 import { log } from "../../system/logger/index.js";
+import { publishPhotoLocationsChanged } from "../../events/photo-locations-change.js";
 
 /** Persisted sidecar shape. */
 export interface PhotoLocationSidecar {
@@ -59,7 +60,9 @@ function partitionForAttachment(attachmentRelativePath: string): string {
   const segments = attachmentRelativePath.split("/").filter(Boolean);
   // segments = [data, attachments, YYYY, MM, filename]
   if (segments.length < 5) return "";
-  return path.posix.join(segments[2], segments[3]);
+  const [, , year, month] = segments;
+  if (year === undefined || month === undefined) return "";
+  return path.posix.join(year, month);
 }
 
 /** Compute the absolute sidecar path for a saved attachment. */
@@ -111,6 +114,8 @@ async function writeSidecarSafe(sidecarPath: string, payload: PhotoLocationSidec
       attachment: payload.photo.relativePath,
       hasGps: payload.exif.lat !== undefined && payload.exif.lng !== undefined,
     });
+    // Nudge an open photoLocations View to refetch without polling.
+    publishPhotoLocationsChanged();
   } catch (err) {
     log.warn("photo-locations", "sidecar write failed", { attachmentRelativePath: payload.photo.relativePath, error: String(err) });
   }

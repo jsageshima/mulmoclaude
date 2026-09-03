@@ -45,11 +45,11 @@ type Role = keyof typeof ROLE_LABELS;
 
 export interface ExportChatOptions {
   /** Friendly role / persona name shown in the document title (e.g. "General"). */
-  sessionRoleName?: string;
+  sessionRoleName?: string | undefined;
   /** ISO string for the document's "Exported …" line. Defaults to `new Date()`. */
-  exportedAt?: string;
+  exportedAt?: string | undefined;
   /** Per-uuid epoch-ms map matching `ActiveSession.resultTimestamps`. */
-  resultTimestamps?: Map<string, number>;
+  resultTimestamps?: Map<string, number> | undefined;
   /** Resolver for workspace-relative file paths (currently the
    *  `artifacts/documents/*.md` form used by presentDocument). Returns
    *  the file's text content, or null if the read fails. Omit it to
@@ -65,18 +65,20 @@ function formatHHMM(epochMs: number): string {
   return `${hours}:${minutes}`;
 }
 
+// Own-property check via Object.prototype.hasOwnProperty so an
+// inherited key on the runtime ROLE_LABELS object (e.g. `toString`,
+// or anything that crawled in via Object.prototype pollution)
+// can't satisfy the gate and produce a `## undefined` speaker line
+// (#1065 review).
+function isRole(value: unknown): value is Role {
+  return typeof value === "string" && Object.prototype.hasOwnProperty.call(ROLE_LABELS, value);
+}
+
 /** Narrow `data?.role` to a known speaker label. Defaults to "assistant". */
 function roleOf(result: ToolResultComplete): Role {
   const { data } = result;
-  // Own-property check via Object.prototype.hasOwnProperty so an
-  // inherited key on the runtime ROLE_LABELS object (e.g. `toString`,
-  // or anything that crawled in via Object.prototype pollution)
-  // can't satisfy the gate and produce a `## undefined` speaker line
-  // (#1065 review).
-  if (isRecord(data) && typeof data.role === "string" && Object.prototype.hasOwnProperty.call(ROLE_LABELS, data.role)) {
-    return data.role as Role;
-  }
-  return "assistant";
+  const role = isRecord(data) ? data.role : undefined;
+  return isRole(role) ? role : "assistant";
 }
 
 /** Pull the displayable text from a text-response result. Falls back to
@@ -99,7 +101,9 @@ function isTextResponse(result: ToolResultComplete): boolean {
 // previously slip past `matchFenceRun` and any `# heading` line
 // inside got mistakenly demoted (#1065 review).
 const FENCE_RUN_RE = /^ {0,3}(`{3,}|~{3,})/;
+// Keep the `{1,6}` bound in step with MAX_HEADING_DEPTH below.
 const ATX_HEADING_RE = /^(#{1,6})([ \t].*)$/;
+const MAX_HEADING_DEPTH = 6;
 
 interface OpenFence {
   char: "`" | "~";
@@ -111,10 +115,9 @@ interface OpenFence {
  *  length so the closing logic can apply GFM's rules (close fence
  *  must be the same char and at least as long as the open). */
 function matchFenceRun(line: string): OpenFence | null {
-  const match = FENCE_RUN_RE.exec(line);
-  if (!match) return null;
-  const [, run] = match;
-  return { char: run[0] as "`" | "~", len: run.length };
+  const run = FENCE_RUN_RE.exec(line)?.[1];
+  if (run === undefined) return null;
+  return { char: run.startsWith("`") ? "`" : "~", len: run.length };
 }
 
 /** A line closes `open` only when it uses the same fence char, has at
@@ -154,13 +157,12 @@ function demoteHeadings(markdown: string, levels: number): string {
       out.push(line);
       continue;
     }
-    const match = ATX_HEADING_RE.exec(line);
-    if (!match) {
+    const [, hashes, rest] = ATX_HEADING_RE.exec(line) ?? [];
+    if (hashes === undefined || rest === undefined) {
       out.push(line);
       continue;
     }
-    const [, hashes, rest] = match;
-    const newDepth = Math.min(6, hashes.length + levels);
+    const newDepth = Math.min(MAX_HEADING_DEPTH, hashes.length + levels);
     out.push(`${"#".repeat(newDepth)}${rest}`);
   }
   return out.join("\n");
