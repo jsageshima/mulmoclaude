@@ -225,6 +225,41 @@ shipped registry repo's README. Common rejections:
 - `name` reuses the reserved value `official`.
 - `name` doesn't match `[A-Za-z0-9][A-Za-z0-9_-]{0,31}`.
 
+## A collection's icon shows up as letters, or smears over its neighbours
+
+### Symptoms
+
+- A collection / feed / pinned shortcut draws its icon NAME as text
+  (`podcasts`, or a fragment like `_A__C`) instead of a glyph.
+- The text spills out of its square and overlaps the buttons next to it
+  in the launcher bar.
+
+### Cause + fix
+
+`schema.icon` was set to something the Material Symbols font has no
+ligature for. The font matches icons by LIGATURE, so an unknown value
+is simply laid out as ordinary text.
+
+Valid names are lowercase letters, digits and underscores only —
+`podcasts`, `rss_feed`, `menu_book`, `3d_rotation`. Capitals, spaces
+and hyphens never match (`Podcasts` and `menu-book` are the usual
+typos). Look the name up in the Material Symbols set before writing it;
+do not invent one.
+
+An **emoji is a valid alternative** and is often the better choice: it
+is in colour and stands out among the monochrome glyphs, which is the
+point when several collections would otherwise share a look-alike icon
+(`podcasts` / `rss_feed` / `menu_book`). Set `"icon": "🎙️"` the same way you
+would set a name. Only the first GRAPHEME is drawn — one emoji, whatever
+number of code points it is built from (a variation selector, a skin tone, a
+ZWJ family) — so write exactly one glyph and nothing after it.
+
+If the smearing persists after the value is corrected, the surface
+drawing it is bypassing `IconGlyph`
+(`@mulmoclaude/core/plugin-vue`) — every schema-authored icon must go
+through it rather than into a bare
+`<span class="material-symbols-outlined">`.
+
 ## A hand-placed custom role never appears in the list
 
 ### Symptoms
@@ -364,6 +399,42 @@ missing key to `.env` (restart the server) or rewrite the script's
 `imageParams` / `movieParams` / speaker providers to ones that have
 keys configured. Don't retry the render unchanged — the same provider
 will fail the same way.
+
+## MulmoScript narration — wrong voice, ignored direction, or every beat re-recorded
+
+### Symptoms
+
+- A non-default language (`speechParams.speakers.<name>.lang.<code>`) renders
+  in a different voice, or fails on a missing `OPENAI_API_KEY` even though the
+  script names `gemini` everywhere.
+- `speechOptions.instruction` or `speed` has no audible effect on the narration.
+- A small edit to a speaker re-generates audio for **every** beat, including the
+  ones whose text never changed.
+
+### Cause
+
+Speech settings resolve through silent fallbacks — the schema does not reject a
+missing field, it fills one in:
+
+- A `lang` entry **replaces** the whole speaker; it does not extend it. Whatever
+  the entry omits falls back to the schema and provider defaults, so one holding
+  only `voiceId` loses `provider` (which then resolves to `openai`), `model`, and
+  `speechOptions`.
+- `instruction` is dropped by the `google` provider unless the speaker also sets
+  a `model`; `speed` is ignored by `gemini` altogether.
+- Each beat's audio file is cached under a hash of that beat's `text` plus the
+  speaker's `voiceId` + `provider` + `model` + `speechOptions`. Editing the
+  speaker is a new cache key for every beat that speaks through it — the whole
+  script when there is one speaker — so it is re-recorded and re-billed.
+
+### Fix
+
+Repeat every field the parent speaker sets — `provider` above all — inside each
+`lang` entry. Express pacing for Gemini through `instruction` rather than
+`speed`. Settle voice, model, and delivery **before** the first render — and when
+a change is genuinely wanted, say up front that every beat of that speaker
+re-records, rather than letting the bill surprise the user. Field-by-field
+reference: `config/helps/mulmoscript.md` → speechParams.
 
 ## Build / yarn workspace ordering
 

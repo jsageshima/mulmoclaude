@@ -8,7 +8,402 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 
 ## [Unreleased]
 
+---
+
+## [1.15.1] - 2026-09-03
+
+**A stdio MCP server run on the host from inside the Docker sandbox now actually reaches the agent.**
+
 ### Fixed
+
+#### A stdio MCP server opted into `hostExecInDocker` never reached the agent (#3018, PR #3036)
+
+The documented opt-in that runs a stdio MCP server on the host while the Docker sandbox is on has
+never worked, for any server, since it shipped in #1421 Phase B (2026-05-18). The shim logged
+`stdio→http shim ready`, `/api/diagnostics/report` listed the server, and the agent got zero
+tools. Two independent defects, either one enough on its own.
+
+**The spec named the wrong transport.** `prepareUserServers` wrote `{ type: "http", url: "…/sse" }`,
+but `supergateway` defaults `--outputTransport` to `sse` for `--stdio` and serves a GET stream at
+`/sse` with POSTed messages at `/message` — there is no `POST /sse`. The CLI treats `type: "http"`
+as Streamable HTTP, so it POSTed `initialize` to the stream path, took a 404, and registered the
+server with no tools.
+
+**The readiness probe consumed the gateway's only session.** `supergateway` keeps a single MCP
+`Server` and calls `server.connect()` on every `GET /sse`; the second connect throws
+`Already connected to a transport` inside an Express handler, which is unhandled and takes the
+gateway down with its stdio child. `probeOnce` opened that stream and never released it, so the
+agent's connect was always the fatal second one. Closing the probe's stream does not help — the
+gateway never calls `server.close()`. Readiness is now proven by `POST /message` without a
+`sessionId`, which answers 400 from a route that never touches the `Server`.
+
+**Why both signals looked healthy.** The `shim ready` log came from a probe that validated the
+**SSE** endpoint while the caller labelled the spec `http` — the probe was quietly proving the
+mismatch. And "MCP servers" in `/api/diagnostics/report` is `Object.keys(loadMcpConfig().mcpServers)`,
+read from `config/mcp.json`: it reports what is **configured**, never what is **connected**. The
+CLI does report `status: "failed"` for the server, but nothing on the host side reads it, so no
+error surfaced.
+
+**Nothing to change in your config.** A `config/mcp.json` entry that was correct before is correct
+now. User config still accepts only `http` and `stdio`; the `sse` spec is produced internally by
+the shim and `isMcpServerSpec` continues to reject it, so the Settings UI gains no new option.
+
+Verified end to end through the real `prepareUserServers` + `startStdioHttpShim` + `claude` CLI
+against `@modelcontextprotocol/server-memory`: `status: "connected"` with all nine tools.
+
+#### `@mulmoclaude/core@4.7.0` — a version-only republish of 4.6.0, no code change
+
+Released 2026-09-03. The 4.6.0 publish had already landed when the release was re-run, and npm
+refuses to republish a version, so the repair is a new number rather than a re-publish of the old
+one (the same reasoning as 4.1.1). **The two are the same build**: the published tarballs are
+identical across all 452 files except the `version` string, and the tree between the tags differs
+by that one line.
+
+Nothing to do if you are already on 4.6.0. No dependency ranges move — every consumer declares a
+`^4.x` caret and converges on 4.7.0 on its own.
+
+#### `@mulmoclaude/core@4.6.0` — a custom view's staging base is decided per SLUG, not per root (#3031, PR #3032; mulmoterminal#1957, mulmoterminal#1955)
+
+Released 2026-09-03. Also shipped unchanged as 4.7.0 (above). `readSourceAwareFile` prepended the `data/skills/<slug>/` staging base for
+every project-scope collection whenever the ROOT had a staging tree, without checking that the
+slug itself was staged — `stagingSkillDir(root, slug)` only answers "does this root stage" and
+then joins the slug.
+
+A staged workspace does not hold only staged collections. It also holds ones imported through the
+discover panel and ones committed directly under `.claude/skills/`, and a leftover
+`data/skills/<slug>/views/*.html` beside one of those won on every read — silently, and against
+the copy the repository actually commits.
+
+The read and the custom-view delete path now share one predicate, the newly exported
+**`stagedSkillDir(workspaceRoot, safeSlug)`**, which returns `<staging>/<slug>` only when that
+slug's own `schema.json` is present. `views.ts` had always made this check in `canonicalBase` /
+`schemaWriteTargets`, and its JSDoc has claimed "Matches `readCustomViewHtml` so reads and deletes
+agree on both layouts" since #1836 — sharing the function is what makes that structurally true
+instead of a convention two files had to remember.
+
+**Unchanged**: properly staged collections (staging still wins), imported collections, roots with
+no staging tree (`skillsStagingDir` → `null`), and `user` / `feed` scope. The behaviour moves only
+for a slug that has a stale staging view but no staged schema of its own — there the committed
+copy now wins.
+
+The evidence check uses `lstat`, so a symlink standing in for `schema.json` is not evidence, and
+it **propagates** anything that is not `ENOENT` / `ENOTDIR`. Collapsing an unreadable staging tree
+into "unstaged" would quietly serve the other base's copy, which is the masking the read loop
+already refuses (Sourcery review on #3032). The delete path inherits the same `lstat` semantics —
+previously `stat`, which followed symlinks.
+
+Why this had to land in core: a host binding cannot express the decision. `skillsStagingDir` is
+`(workspaceRoot: string) => string | null` and never sees the slug, so MulmoTerminal could fix
+which ROOTS stage (mulmoterminal#1955) but not which SLUGS are staged. Fixing it here lands for
+both hosts at once.
+
+**No dependency ranges were swept.** Every consumer declares a `^4.x` caret, which floats across
+minors, so they resolve 4.6.0 on their own; nothing in this tree imports `stagedSkillDir` from the
+published package, so the sweep would be tidiness rather than delivery (the same reasoning as
+4.1.1 / 4.3.0). Also refreshed in this window: `zod` `^4.5.2` → `^4.5.4`, plus `@types/node` and
+`tsx` on the dev side (PR #3030).
+
+Ships `@mulmoclaude/accounting-plugin@3.0.0`, `@mulmoclaude/chart-plugin@3.0.0`, `@mulmoclaude/collection-plugin@4.6.0`, `@mulmoclaude/common@1.2.0`, `@mulmoclaude/core@4.7.0`, `@mulmoclaude/form-plugin@2.0.0`, `@mulmoclaude/google-plugin@3.0.0`, `@mulmoclaude/html-plugin@4.0.0`, `@mulmoclaude/markdown-plugin@4.1.0`, `@mulmoclaude/markdown-utils@2.2.0`, `@mulmoclaude/mulmoscript-plugin@4.6.0`, `@mulmoclaude/spotify-plugin@2.0.0`, `@mulmoclaude/x-plugin@1.0.3`.
+
+---
+
+## [1.15.0] - 2026-08-30
+
+**TeX math in the markdown preview, and icons that no longer overlap their neighbour.**
+
+### Fixed
+
+#### An emoji icon rendered at the icon font's metrics and overlapped the button beside it (#2986, PR #2988; #3003, PR #3006)
+
+A `schema.icon` that is not a Material Symbols name — an emoji, most often — was handed to the
+icon font anyway. The font drew it at its own metrics, which pushed the glyph outside its box
+and over whatever sat next to it. Icons are now classified before anything renders them:
+`iconGlyph.ts` decides what a given string *is*, and the shared `IconGlyph` component is the one
+path every surface goes through — the collections index, the collection header, the related
+menu, action buttons, feeds, the roles screen and the launcher's shortcut rail.
+
+Emoji are supported deliberately rather than by accident, the icon-font path carries a11y
+attributes, a blank fallback no longer leaves an empty glyph, and the containment that keeps an
+oversized glyph inside its box no longer depends on the build configuration. Two Tailwind
+`@source` directives were needed alongside it (#2989, PR #2994): the classes that size and
+colour a glyph are spelled out in `@mulmoclaude/core`, which the collection plugin's Vite root
+does not cover, so they fell out of the plugin's own stylesheet and only the host app kept
+rendering them.
+
+#### The dev client proxied to a port the backend was not on (#2975, PR #2977; #2981, PR #2982; #2995, PR #2997)
+
+`yarn dev` starts two panes with no ordering guarantee, and the backend does not always get the
+port `PORT` asked for — a busy default makes it walk forward. The client half derived its proxy
+target from `PORT` regardless, so whenever the request could not be honoured the two addressed
+different ports and the UI sat on "Can't reach the backend".
+
+The wait now FOLLOWS the port the backend published rather than the one it was asked for, and
+Vite re-aims itself when a late publish arrives. `.server-port` is cleared before either pane
+starts so a leftover file from a dead run cannot be mistaken for this startup's, and it is
+written atomically — a reader arriving between the truncate and the write used to see an empty
+file, and one arriving mid-write could see `3002` cut to `300`, which parses as a perfectly
+valid port nothing is listening on. `PORT=0` is usable now: the OS-assigned port was unknowable
+when Vite evaluated its config, and it is knowable once the backend binds it and says so.
+
+#### A write could lose its rename on a loaded Windows runner (#2972, PR #2974)
+
+`writeFileAtomic` retried a Windows rename for about 430 ms. That was not enough under
+contention: the notifier's `active.json` write threw, and the listener waiting on it timed out
+ten seconds later — while the contention it was retrying through had long since cleared. The
+async ladder now runs to about four seconds, because waiting there is nearly free: the call
+yields. The synchronous ladder deliberately stays at 430 ms, since `sleepSync` parks the whole
+thread and a longer budget would not delay one write, it would freeze the process.
+
+### Added
+
+#### Collections and feeds carry an accent colour (#2987, PR #2998)
+
+A collection or feed can name an accent colour, which the launcher draws as a pale ground
+behind its pinned shortcut. The colour survives a reload, and an invalid one falls back
+instead of taking the whole collection down with it.
+
+#### TeX math in the markdown preview
+
+`$…$` and `$$…$$` now typeset in the markdown plugin's document preview, rendered as
+self-contained MathJax **SVG** — no stylesheet and no webfont files enter the published
+tarball, and the formula inherits the surrounding text colour through `currentColor`. Marp
+decks already rendered math (marp-core has it on by default, also via MathJax SVG), so the
+two halves of the same document now agree.
+
+The inline `$` rules are deliberately strict, because `$` is a currency symbol far more often
+than it is a delimiter: no whitespace may hug either delimiter, a digit may not follow the
+closing `$`, an ASCII alphanumeric may not precede the opening one, and the body may not span
+a line break or be shaped like money. So `牛丼は $100 と $200 です。`, `US$5`, `$5-$10` and
+`$1,000$` stay prose, while `円周率は$\pi$です。` typesets. `\$` remains a literal dollar.
+
+`mathjax-full` loads lazily on the first formula, exactly as `mermaid` does — a document with
+no math pulls in nothing.
+
+"Shaped like money" is read from the SHAPE of the number rather than from which separator
+appeared, because a comma groups thousands in English and marks the decimal in most of Europe
+while a dot does the opposite — a rule naming one of them fails half the world's authors either
+way. **Two separators or more** is a formatted amount and stays prose: `$1.000,50$`,
+`$12,345,678$`, `$1 000,50$`. **One separator is a number and typesets**, whatever follows it:
+`$1,5$`, `$3.14159$`, `$3.141$`, `$1,000$`.
+
+That last part changed in 2.2.0. Reading "three digits after one separator" as money took every
+three-decimal constant a maths article writes — π `3.141`, √2 `1.414`, e `2.718`, φ `1.618`,
+γ `0.577`, Avogadro `6.022`, g `9.807` — and left it as literal `$…$` in the prose. What it
+bought was `$1,500$`, and that turns out to be a shape currency prose never reaches: every
+realistic way of writing a price dies at the earlier rules — `$1,000 と $2,000` and
+`合計 $1,000から$500` by the no-whitespace-before-the-close rule, `$1,000-$2,000` by the
+no-digit-after-it rule, `US$1,000` by the no-alphanumeric-before-the-open rule, and
+`価格は $1,000 です` by having no closing `$` at all. What is left is `$1,000$`, both delimiters
+written out — the same shape this module already read as maths for `$5$`, since a person quoting
+a price writes `$1,000` and it is the DOUBLED delimiter that makes it a formula. One reading now
+covers both.
+
+2.0.0 rejected every digits-and-separators body instead, and that was too wide: `1秒を
+$10000$ 個のステップに割る` and `答えは $1$` are how a maths article writes a number, and both
+came out with the dollars still sitting in the prose. The shapes that actually appear in
+currency text were already covered by the other rules — `$100 と $200` by the
+no-whitespace-before-the-close rule, `$5-$10` by the no-digit-after-it rule, `US$5` by the
+no-alphanumeric-before-the-open rule.
+
+`renderMathNodes` also takes an optional EXTRA sanitising pass over the formula's SVG, run
+after the mandatory one rather than instead of it. The TeX `html` package puts `\style` and
+`\class` under the author's control the same way `\href` is, and DOMPurify's defaults keep
+both attributes. That is harmless here — the markdown is a file on the user's own disk, and
+CSS box positioning does not apply to SVG child elements — but it breaks the invariant of a
+host that renders stranger-written markdown on a signed-in origin and has banned
+author-controlled `class` / `style` outright. Such a host now passes its own policy instead of
+forking the renderer. It composes rather than replaces — the baseline runs before it, and again
+after it — so a policy that only strips attributes cannot accidentally re-admit
+`\href{javascript:…}`, and one that returns markup of its own cannot inject it. Nothing changes
+by default.
+
+`@mulmoclaude/markdown-utils` shipped this as **2.0.0** rather than 1.5.0: 1.4.0 published a
+`MathSanitizer` type that no longer exists, and the third argument it named meant "instead of
+the baseline" where it now means "as well as". Both consumers here pass two arguments and are
+unaffected, but the rename is a source break for anyone who read the published type. **2.1.0**
+follows with the narrowed inline-`$` rule described above.
+
+Ships `@mulmoclaude/accounting-plugin@3.0.0`, `@mulmoclaude/chart-plugin@3.0.0`, `@mulmoclaude/collection-plugin@4.6.0`, `@mulmoclaude/common@1.2.0`, `@mulmoclaude/core@4.7.0`, `@mulmoclaude/form-plugin@2.0.0`, `@mulmoclaude/google-plugin@3.0.0`, `@mulmoclaude/html-plugin@4.0.0`, `@mulmoclaude/markdown-plugin@4.1.0`, `@mulmoclaude/markdown-utils@2.2.0`, `@mulmoclaude/mulmoscript-plugin@4.5.2`, `@mulmoclaude/spotify-plugin@2.0.0`, `@mulmoclaude/x-plugin@1.0.3`.
+
+---
+
+## [1.14.0] - 2026-08-26
+
+### Fixed
+
+#### Attachments over 1 MB never reached the server — every bridge (#2956)
+
+`attachChatSocket` never set `maxHttpBufferSize`, so Socket.IO's 1,000,000-byte default
+applied. Base64 inflates a payload by 4/3, so any attachment over roughly 730 KB of raw bytes
+closed the connection before the server could validate it or return an ack — well short of the
+20 MB base64 budget `parseAttachments` enforces, which was therefore unreachable. The bridge
+saw `timeout: socket has been disconnected`; the user saw no reply at all.
+
+Measured against the real socket: 700 KiB relayed, **900 KiB closed the connection**. After
+the fix, 15 MiB (exactly the 20 MB base64 budget) relays and nothing under it disconnects.
+The frame limit is now the attachment budget plus 4 MB of headroom, so `parseAttachments`
+— still 10 attachments and 20 MB — is the gate a bridge actually hits. The socket is
+authenticated at handshake and loopback-only.
+
+This affected Discord, Telegram, LINE and Mastodon alike. Phone photos and screenshots are
+routinely over 1 MB, so most of them were being dropped. Released as
+`@mulmobridge/chat-service@1.1.0`.
+
+#### Discord attachments were never forwarded (#2939)
+
+The bridge did not read `msg.attachments`, and an `if (!text) return;` discarded image-only
+posts before anything else ran — pasting a screenshot did nothing. The wire protocol had
+carried attachments since #382; Discord was the one bridge not connected to it.
+
+Files are now downloaded from Discord's CDN (host-restricted, so a tampered gateway payload
+cannot become an SSRF primitive) and forwarded, with a post carrying only files sent under
+`Describe / analyze this file.` — chat-service rejects an empty `text`, which is why the
+failure was silent. Caps mirror what the server accepts: 8 MB per file and 20 MB of base64
+per message, spent against Discord's declared sizes before download and re-checked against
+the bytes in hand afterwards, so nothing is truncated server-side without the user being told.
+Released as `@mulmobridge/discord@1.1.0`.
+
+#### Mastodon image-only DMs carried the bot's handle as the prompt (#2952)
+
+`stripLeadingMentions` required trailing whitespace, so a mention that ended the body survived:
+a DM of `@bot` plus an image reached the agent with `"@bot"` as its instruction. A reply
+carrying media with a genuinely empty body was rejected by `text is required` and lost the
+image outright. Fixing the strip alone would have moved the first case into the second, so the
+placeholder shipped with it.
+
+`collectImageAttachments` also had no total-size check — four images at the 8 MB cap is about
+42 MB of base64, past both the server budget and the socket frame. Images are now trimmed to
+what one message can carry, with the remainder noted in the body.
+
+Behaviour change: a bare `@bot` mention carrying neither text nor images is now ignored, where
+it previously reached the agent as `"@bot"`. Released as `@mulmobridge/mastodon@1.1.0`.
+
+### Released 2026-08-25
+
+- `@mulmobridge/chat-service@1.1.0`
+- `@mulmobridge/discord@1.1.0`
+- `@mulmobridge/mastodon@1.1.0`
+
+### Added
+
+#### Every beat type is editable, not only an all-slide deck
+
+The editor was shown only when every beat was a `slide`. That was a limit of the OLD iframe
+deck editor, which understood decks and nothing else — it stayed in place through the move to
+`@mulmocast/beat-editor` and kept a markdown script read-only for no reason. The editor handles
+all eight types (`textSlide` / `markdown` / `chart` / `mermaid` / `image` / `movie` / `slide` /
+`html_tailwind`).
+
+The per-beat list is still there, and is still what opens first — rendering each beat's image
+happens on its mount, so it stays the default. The editor is one click away on an **Edit** tab.
+
+#### `presentMulmoScript` can revise one beat instead of resending the deck (#2949)
+
+`filePath` + `beatIndex` + `beat` replaces that one beat and presents the result. Asking the
+agent to change a single slide used to mean re-sending the whole script: expensive on a long
+deck, and it overwrites anything edited in the canvas meanwhile.
+
+`beatIndex` and `beat` are required together — an index with no replacement is reported rather
+than ignored, since ignoring it would look like a successful edit that changed nothing.
+
+#### Leaving the deck editor writes the pending edit (#2949)
+
+Asking the agent to change a script means moving focus out of the editor first — and in
+MulmoTerminal the agent is a terminal, so there is no "message sent" event a plugin could hook.
+Flushing on the way out lands ahead of every request without the host announcing one.
+
+The debounce is short enough that it has usually fired already; this closes the case where it
+has not, which would otherwise have the agent read a file missing the last thing the user typed.
+
+#### An agent's edit to a MulmoScript now appears in an open canvas (#2949)
+
+The preview only updated when the person in front of it typed. An agent writing the same
+script left the canvas showing the old file until it was reopened — the plugin's pubsub
+channel carries image / audio / movie generation, and nothing carried the script itself.
+
+`updateScript` / `updateBeat` now broadcast after the write lands, and an open View reloads
+from disk. Every write carries an `origin`, and a View ignores the echo of its own: without
+that, a save would come back and rebuild the element the caret is in on every keystroke.
+
+This is the first half of "a human and an agent taking turns on the same script". Flushing the
+editor's pending keystrokes when a request is sent to the agent, and locking the editor while
+the agent works, are still to come.
+
+### Changed
+
+#### The MulmoScript deck editor now runs on `@mulmocast/beat-editor` (#2945)
+
+`@mulmocast/deck-web` is deprecated as a rename, but the component the plugin used —
+`MulmoScriptDeckEditor` — was removed along with the iframe editor, so this is a swap rather
+than a rename. `BeatListEditor` takes and emits a beat array, and the script goes through
+`beatsOf` / `withBeats` on the way in and out; writing `{ ...script, beats }` by hand would drop
+`presentationStyle` and `slideParams` silently.
+
+The `layout="compact"` prop is gone: the editor lays itself out from its own width, so inside
+the plugin card the editing pane moves below the beat list instead of beside it.
+
+This also fixes a stylesheet gap that predates the migration. Nothing imported the editor's
+`style.css`, and Tailwind only scans the package it is building, so the deck editor had been
+rendering without `w-96`, `min-h-0`, `overflow-auto` or `border-r`. It is imported from the
+plugin now, which keeps it correct on any host rather than one that remembers to add an
+`@source`.
+
+`@mulmoclaude/mulmoscript-plugin` goes to **4.0.0** — the peer dependency change is breaking.
+
+### Fixed
+
+#### The lint called a Japanese wiki page both missing and orphaned at the same time (#2944)
+
+`index.md` supports three shapes, and one of them — `- [[page name]]` — derives
+the entry's slug by slugifying the text between the brackets. For a page file
+named in Japanese that produced `-4`, while the file itself is indexed under its
+real stem. The two never met, so the same page was reported as an index entry
+whose file is missing AND as a file the index never mentions. Following either
+diagnostic makes it worse.
+
+Entries whose only identifier is human-written text now keep a safe non-ASCII
+name verbatim, the same rule the "create this page" hint uses. ASCII entries are
+untouched: `- [[Sakura Internet]]` still indexes `sakura-internet`, and a name no
+file could carry still falls back to the old slug rather than becoming an empty
+entry.
+
+An index entry written with no page name at all — `- [[|display text]]` — used to
+borrow the display half as its slug, so a typo could quietly name a real page and
+disappear from the report. It is now reported as a malformed entry instead, with
+a message that says what is wrong rather than the old "references `` but the file
+does not exist".
+
+One consequence worth knowing about: `findTagDrift` looks its pages up by
+`entry.slug`, so for these pages it has been silently skipping the check
+entirely. It now runs, and a wiki with genuine frontmatter/index tag differences
+on non-ASCII pages will start reporting them.
+
+#### Wiki pages named in Japanese could not be opened, and every link to one was reported broken (#2940)
+
+A wiki page's slug IS its filename stem, so a page saved as
+`不耕起栽培-カバークロップ4年計画.md` is indexed under exactly that name. Every
+lookup, though, ran the target through `wikiSlugify` first — which strips all
+non-ASCII — and then searched for the remnant, `-4`. Nothing could match: opening
+the page returned `pageExists: false` and told the agent to create
+`wiki/pages/-4.md`, the lint flagged each `[[…]]` link to it as broken, and the
+graph dropped the edge. One reporter had 44 of 50 pages in this state; the six
+that worked were the ones whose index.md title happened to equal their filename,
+which is the only fallback that existed.
+
+Resolution now goes through one shared rule, `matchWikiSlug`: try the untouched
+name against the known page slugs first, then the slugified form. ASCII links are
+unaffected — `[[Sakura Internet]]` still finds `sakura-internet.md` — and a page
+file whose name carries capitals (`MyPage.md`) now resolves too, which it did not
+before. The page resolver, the lint and the graph all call it, so they cannot
+disagree again, and a "page not found" now names the file the author actually
+meant.
+
+The lint also gained the index.md title fallback the resolver and the graph
+already had, so a link written as a page's display title is no longer reported
+broken while both of them follow it.
+
+The write path never had this problem: it validates with `isSafeSlug`, which
+accepts non-ASCII names, as does the router guard. Only reads were broken.
 
 #### A phone view's page ends early instead of coming back with a hole in it (#2924)
 
@@ -33,12 +428,12 @@ it requested would skip records; both examples in `custom-view-remote.md` use
 Measured on real photographs through the shipped resize (rotate → fit inside →
 JPEG q72), at `imageMaxEdge: 384` and the default page limit of 50:
 
-| thumbnail | before | after |
-|---|---|---|
-| ≤17 KB | 50 shown, 0 placeholders | unchanged |
-| 18 KB | 48 shown, **2 placeholders** | 48 items, 0 placeholders |
-| 20 KB | 43 shown, **7 placeholders** | 43 items, 0 placeholders |
-| 25 KB | 34 shown, **16 placeholders** | 34 items, 0 placeholders |
+| thumbnail | before                        | after                    |
+| --------- | ----------------------------- | ------------------------ |
+| ≤17 KB    | 50 shown, 0 placeholders      | unchanged                |
+| 18 KB     | 48 shown, **2 placeholders**  | 48 items, 0 placeholders |
+| 20 KB     | 43 shown, **7 placeholders**  | 43 items, 0 placeholders |
+| 25 KB     | 34 shown, **16 placeholders** | 34 items, 0 placeholders |
 
 The same images render either way; what changes is whether the rest of the page
 arrives broken now or intact on the next scroll. A real photo at 384 px inlines
@@ -199,6 +594,7 @@ costs the same 3 s — only the give-up path pays the longer window.
 The error the turn died on is surfaced either way. It was being swallowed for a
 replay; when the replay is refused, it is emitted instead of the turn ending
 silently.
+
 #### `yarn dev` served the SPA instead of an HTML page outside `artifacts/html/` (#2928)
 
 `presentHtml`'s `path` form opens ANY page on disk, and the pane's iframe reaches
@@ -326,7 +722,7 @@ translation behind it.
 
 ### Changed
 
-#### `@mulmoclaude/mulmoscript-plugin@3.1.0` — the deck editor's peer moves to `@mulmocast/deck-web@^2.0.0` (#2941)
+#### `@mulmoclaude/mulmoscript-plugin@4.4.0` — the deck editor's peer moves to `@mulmocast/deck-web@^2.0.0` (#2941)
 
 Released 2026-08-24. The plugin's peer declaration still read `^1.1.1` while both
 hosts had moved to deck-web 2.0.0, so every install printed
@@ -358,7 +754,7 @@ not on a run.
 
 ### Package releases
 
-Ships `@mulmoclaude/accounting-plugin@3.0.0`, `@mulmoclaude/chart-plugin@3.0.0`, `@mulmoclaude/collection-plugin@4.2.0`, `@mulmoclaude/common@1.2.0`, `@mulmoclaude/core@4.3.0`, `@mulmoclaude/form-plugin@2.0.0`, `@mulmoclaude/google-plugin@3.0.0`, `@mulmoclaude/html-plugin@4.0.0`, `@mulmoclaude/markdown-plugin@4.0.0`, `@mulmoclaude/markdown-utils@1.3.5`, `@mulmoclaude/mulmoscript-plugin@3.1.0`, `@mulmoclaude/spotify-plugin@2.0.0`, `@mulmoclaude/x-plugin@1.0.3`.
+Ships `@mulmoclaude/accounting-plugin@3.0.0`, `@mulmoclaude/chart-plugin@3.0.0`, `@mulmoclaude/collection-plugin@4.4.0`, `@mulmoclaude/common@1.2.0`, `@mulmoclaude/core@4.4.2`, `@mulmoclaude/form-plugin@2.0.0`, `@mulmoclaude/google-plugin@3.0.0`, `@mulmoclaude/html-plugin@4.0.0`, `@mulmoclaude/markdown-plugin@4.0.0`, `@mulmoclaude/markdown-utils@1.3.5`, `@mulmoclaude/mulmoscript-plugin@4.4.0`, `@mulmoclaude/spotify-plugin@2.0.0`, `@mulmoclaude/x-plugin@1.0.3`.
 
 ## [1.13.2] - 2026-08-15
 
